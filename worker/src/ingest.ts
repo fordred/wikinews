@@ -50,6 +50,10 @@ export async function fetchContent(
   const rev = data.query?.pages?.[0]?.revisions?.[0];
   const wikitext = rev?.slots?.main?.content;
   if (!rev || wikitext === undefined) return null;
+  if (wikitext.length > 100_000) {
+    console.error("oversized wikitext for", title, wikitext.length);
+    return null;
+  }
   return { revid: rev.revid, wikitext, timestamp: rev.timestamp ?? "" };
 }
 

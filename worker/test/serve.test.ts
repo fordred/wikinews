@@ -152,6 +152,16 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /<span aria-disabled="true">Tomorrow →<\/span>/);
     });
 
+    await t.test("oversized wikitext is treated as missing (404)", async () => {
+      resetStub();
+      pages = { [yesterdayTitle]: { revid: 200, content: "x".repeat(100_001) } };
+      const { ctx } = fakeCtx();
+      const res = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`), env(), ctx,
+      );
+      assert.equal(res.status, 404);
+    });
+
     await t.test("cacheControlFor hot vs historical", () => {
       assert.match(cacheControlFor(todayIso, todayIso), /max-age=30, s-maxage=60/);
       assert.match(cacheControlFor(yesterdayIso, todayIso), /max-age=30, s-maxage=60/);
@@ -274,6 +284,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const body = await res.text();
       assert.match(body, /wikinews-v1/);
       assert.match(body, /addEventListener\("fetch"/);
+      assert.match(body, /cache\.delete/);
       assert.equal(fetchUrls.length, 0);
     });
 

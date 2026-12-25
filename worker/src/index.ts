@@ -93,6 +93,7 @@ self.addEventListener("fetch", (e) => {
     const cached = await cache.match(req, { ignoreSearch: true });
     const network = fetch(req).then(async (res) => {
       if (res.status === 200) await cache.put(req, res.clone());
+      else if (res.status === 404 || res.status === 410) await cache.delete(req);
       return res;
     }).catch(() => cached);
     return cached || network;
@@ -191,6 +192,14 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   return Response.json({ purged: tags }, { headers: sec({}) });
 }
 
+function timingSafeEqualStr(a: string, b: string): boolean {
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < b.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 type AdminAuth = { ok: true } | { ok: false; status: 404 | 403 };
 
 function adminAuth(request: Request, env: Env): AdminAuth {
@@ -200,7 +209,7 @@ function adminAuth(request: Request, env: Env): AdminAuth {
     (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "") ||
     request.headers.get("x-admin-token") ||
     "";
-  return supplied === stored ? { ok: true } : { ok: false, status: 403 };
+  return timingSafeEqualStr(supplied, stored) ? { ok: true } : { ok: false, status: 403 };
 }
 
 async function handleAdminStatus(request: Request, env: Env): Promise<Response> {
@@ -276,6 +285,12 @@ export default {
 
     if (url.pathname === "/__admin/purge") {
       return handleAdminPurge(request, env, ctx);
+    }
+    if (
+      (url.pathname === "/sitemap.xml" || url.pathname === "/robots.txt" || url.pathname === "/sw.js") &&
+      url.search
+    ) {
+      return new Response(null, { status: 302, headers: sec({ location: url.pathname }) });
     }
     if (url.pathname === "/sw.js") {
       if (request.method !== "GET" && request.method !== "HEAD") {

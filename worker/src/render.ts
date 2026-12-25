@@ -4,7 +4,7 @@
 const COMMENT_RE = /<!--[\s\S]*?-->/g;
 const TEMPLATE_RE = /\{\{[^{}]*\}\}/g;
 const REF_RE = /<ref\b[^>]*>(?:[\s\S]*?<\/ref>)?/g;
-const LINK_RE = /\[\[([^\]|]+)(?:\|([^\]]*))?\]\]|\[(https?:\/\/[^\s\]]+)(?:[ \t]+([^\]]*))?\]/g;
+const LINK_RE = /\[\[([^\]|]{1,300})(?:\|([^\]]{0,1000}))?\]\]|\[(https?:\/\/[^\s\]]{1,2000})(?:[ \t]+([^\]]{0,1000}))?\]/g;
 const HEADING_BOLD_RE = /^'''(.+)'''$/;
 const HEADING_EQ_RE = /^={2,6}\s*(.+?)\s*={2,6}$/;
 const LIST_RE = /^(\*+)\s?(.*)$/;
@@ -43,21 +43,23 @@ function inline(text: string): string {
 
 function stripComments(wt: string): string {
   // Loop to a fixpoint: a single pass can recombine surrounding fragments
-  // into a brand-new comment (e.g. "<!-<!--x-->-evil-->").
-  let prev;
-  do {
-    prev = wt;
-    wt = wt.replace(COMMENT_RE, "");
-  } while (wt !== prev);
+  // into a brand-new comment (e.g. "<!-<!--x-->-evil-->"). Capped passes
+  // bound CPU on adversarial nesting (real pages need 1-2).
+  for (let i = 0; i < 20; i++) {
+    const next = wt.replace(COMMENT_RE, "");
+    if (next === wt) break;
+    wt = next;
+  }
   return wt;
 }
 
 export function stripTemplates(wt: string): string {
-  let prev;
-  do {
-    prev = wt;
-    wt = wt.replace(TEMPLATE_RE, "");
-  } while (wt !== prev);
+  // Cap iterations: adversarial deep nesting must not loop unboundedly.
+  for (let i = 0; i < 20; i++) {
+    const next = wt.replace(TEMPLATE_RE, "");
+    if (next === wt) break;
+    wt = next;
+  }
   return stripComments(wt.replace(REF_RE, ""));
 }
 

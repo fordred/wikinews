@@ -90,6 +90,13 @@ test("comment stripping loops to a fixpoint (recombination)", () => {
   assert.equal(stripTemplates("<!-<!--x-->-evil-->hello"), "hello");
 });
 
+test("stripTemplates caps iterations on deep template nesting", () => {
+  const deep = "{{".repeat(50) + "x" + "}}".repeat(50);
+  const out = stripTemplates(deep);
+  assert.ok(out.length < deep.length);
+  assert.ok(out.includes("{{")); // capped: residual nesting remains rather than looping unboundedly
+});
+
 test("2010 format renders", () => {
   const html = renderWikitext(contentOf("2010 June 15"));
   assert.ok(html.length > 3000);
