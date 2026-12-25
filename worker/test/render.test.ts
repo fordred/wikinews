@@ -1,0 +1,91 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+import { renderWikitext, filterDayChanges } from "../src/render.js";
+import {
+  allDayIsos, isoFromTitle, parseRoute, slugForIso, titleForDate,
+} from "../src/dates.js";
+
+const days = JSON.parse(readFileSync(new URL("fixtures/days.json", import.meta.url), "utf8"));
+const rcLarge = JSON.parse(readFileSync(new URL("fixtures/rc-large.json", import.meta.url), "utf8"));
+const contentOf = (suffix: string): string =>
+  days.query.pages.find((p: { title: string }) => p.title.endsWith(suffix)).revisions[0].slots.main.content;
+
+test("modern format renders headings, nested lists and links", () => {
+  const html = renderWikitext(contentOf("2026 December 24"));
+  assert.match(html, /<h4>Armed conflicts and attacks<\/h4>/);
+  assert.match(html, /<a href="https:\/\/en\.wikipedia\.org\/wiki\/Middle_Eastern_crisis_/);
+  assert.match(html, /<a href="https:\/\/english\.aawsat\.com\/[^"]+">\(Asharq al-Awsat\)<\/a>/);
+  assert.ok((html.match(/<a href=/g) || []).length >= 70);
+  assert.ok(!html.includes("{{"));
+  assert.ok(!html.includes("<!--"));
+  assert.ok(!html.includes("[watch]"));
+});
+
+test("legacy |content= wrapper (Jan 2025) renders non-empty", () => {
+  const html = renderWikitext(contentOf("2025 January 15"));
+  assert.match(html, /<h4>Armed conflicts and attacks<\/h4>/);
+  assert.ok(html.length > 5000);
+  assert.ok((html.match(/<a href=/g) || []).length >= 100);
+});
+
+test("2015 semicolon headings render", () => {
+  const html = renderWikitext(contentOf("2015 September 19"));
+  assert.match(html, /<h4>Armed conflicts and attacks<\/h4>/);
+  assert.ok(html.length > 5000);
+});
+
+test("2004 legacy wrapper with <ref> citations renders clean", () => {
+  const html = renderWikitext(contentOf("2004 January 15"));
+  assert.match(html, /<a href="https:\/\/en\.wikipedia\.org\/wiki\/United_Nations">United Nations<\/a>/);
+  assert.ok(html.length > 3000);
+  assert.ok(!html.includes("washtimes.com")); // citation templates stripped
+  assert.ok(!html.includes("<ref"));
+  assert.ok(!html.includes("{{"));
+});
+
+test("filterDayChanges keeps only day pages, latest revid wins", () => {
+  const events = [
+    { title: "Portal:Current events/2026 December 24", type: "edit", revid: 10 },
+    { title: "Portal:Current events/2026 December 24", type: "edit", revid: 12 },
+    { title: "Portal:Current events/2026 December 24", type: "edit", revid: 11 },
+    { title: "Portal:Anarchism", type: "edit", revid: 99 },
+    { title: "Portal:Current events/Sidebar", type: "edit", revid: 98 },
+    { title: "Portal:Current events/2026 December 25", type: "new", revid: 5 },
+    { title: "Portal:Current events/2026 December 20", type: "delete", revid: 7 },
+  ];
+  const map = filterDayChanges(events);
+  assert.equal(map.size, 3);
+  assert.equal(map.get("Portal:Current events/2026 December 24")?.revid, 12);
+  assert.equal(map.get("Portal:Current events/2026 December 20")?.type, "delete");
+});
+
+test("filterDayChanges on real RC payload finds day edits", () => {
+  const map = filterDayChanges(rcLarge.query.recentchanges);
+  assert.ok(map.size > 0);
+  for (const title of map.keys()) assert.match(title, /^Portal:Current events\/\d{4} /);
+});
+
+test("title <-> iso roundtrip and slugs", () => {
+  const d = new Date(Date.UTC(2025, 0, 15));
+  assert.equal(titleForDate(d), "Portal:Current events/2025 January 15");
+  assert.equal(isoFromTitle("Portal:Current events/2025 January 15"), "2025-01-15");
+  assert.equal(isoFromTitle("Portal:Current events/Sidebar"), null);
+  assert.equal(slugForIso("2026-12-25"), "261225");
+});
+
+test("parseRoute accepts home, short and long dates, rejects junk", () => {
+  assert.deepEqual(parseRoute("/"), { home: true });
+  assert.deepEqual(parseRoute("/261225"), { iso: "2026-12-25" });
+  assert.deepEqual(parseRoute("/261225.html"), { iso: "2026-12-25" });
+  assert.deepEqual(parseRoute("/2025-01-15"), { iso: "2025-01-15" });
+  assert.equal(parseRoute("/261332"), null); // month 13
+  assert.equal(parseRoute("/2025-02-30"), null);
+  assert.equal(parseRoute("/feed.xml"), null);
+});
+
+test("allDayIsos spans the archive start (2002)", () => {
+  const all = [...allDayIsos(new Date(Date.UTC(2002, 0, 3)))];
+  assert.deepEqual(all, ["2002-01-01", "2002-01-02", "2002-01-03"]);
+});

@@ -1,0 +1,116 @@
+# Wikinews — Wikipedia current events to mobile in <10 packets
+
+Clean-slate rebuild (2026-12-25): pull-through transforming proxy on
+Cloudflare Workers Caching, invalidated by a 1-minute cron poller.
+Supersedes the previous push-to-KV design (kept only as rollback).
+
+## Goal and budgets
+
+- Repeat visits in <10 TCP packets (single-file pages, no subresources;
+  body ~3.6KB Brotli for a full day ≈ 3 segments @1460 MSS vs 24 before).
+  Cold TCP/TLS first visits cannot beat handshake+cert (~14 packets);
+  HTTP/3 advertised via `alt-svc`.
+- Freshness: Wikipedia edit → visible p95 <2 min for today (cron detects
+  ≤60s, tag purge, next request revalidates); historical edits same path.
+- Cost $0: Workers/KV free tiers + Wikimedia public APIs. GitHub is not
+  in the hot path (its scheduled workflows measured median ~5.5h gaps).
+
+```mermaid
+flowchart LR
+  subgraph Phone["📱 Mobile browser"]
+    U[GET /261224<br/>revalidate with ETag revid]
+  end
+  subgraph CF["☁️ Cloudflare workers.dev"]
+    WC[Workers Caching<br/>Cache-Tag: day-YYYY-MM-DD]
+    W[Worker fetch: pull wikitext,<br/>render minimal HTML]
+    CRON[Worker cron 1 min<br/>RC poll → purge changed tags]
+    KV[(KV registry only<br/>rev:YYYY-MM-DD → revid)]
+    WC --> W
+    CRON --> KV
+    CRON -->|ctx.cache.purge| WC
+  end
+  subgraph WM["🏛️ Wikimedia API (en.wikipedia.org)"]
+    API[revisions ids check · content on change]
+  end
+  U --> WC
+  W --> API
+  CRON --> API
+```
+
+## Serving (pull)
+
+- Routes: `/` (today, falling back to yesterday while today's page is
+  empty), `/YYMMDD`, `/YYYY-MM-DD` (optional `.html`). Range-validated
+  (2002-01-01…tomorrow) before any upstream call; missing upstream
+  pages 404 with 60s negative cache.
+- On miss/revalidation: one ids-only revid check; `If-None-Match` hit →
+  `304`; otherwise fetch wikitext, render, serve. HEAD skips content fetch.
+- Response: `Cache-Tag: day-<iso>` (+ `current` on `/`), `ETag: "<revid>"`,
+  attribution footer (CC BY-SA). Nav at top: ← Yesterday, centered date,
+  Tomorrow → (disabled when the adjacent page cannot exist yet).
+- TTLs: today `max-age=30, s-maxage=60, SWR 120, stale-if-error 86400`;
+  yesterday `300/300, SWR 3600`; historical `3600, SWR 86400,
+  stale-if-error 604800`. (Edge may strip `ETag`/`Cache-Tag` client-side;
+  cache layer still revalidates correctly — observed.)
+
+## Invalidation
+
+Cron (`* * * * *`, the only schedule): RecentChanges 10-min overlap
+window (namespace 100, day-page titles) + forced today/yesterday revid
+check. On revid change vs KV registry: write `rev:<iso>`, then
+`ctx.cache.purge({tags:["day-<iso>", …]})` (+ `current` for hot dates).
+No KV page storage, no sweep/seeding — archive is pull-on-demand back
+to 2002-01-01 (sporadic before 2003; missing dates 404 gracefully).
+
+Rendering (`worker/src/render.ts`): modern `top=no` and legacy
+`|content=` wrapper eras (incl. leading-comment 2004 pages), `;`/`'''`
+section headings, nested `*` lists, `[[links]]`, external source links,
+template/comment/ref stripping, full escaping. Measured ~43µs/page on a
+CF isolate; busy poll invocation ~0.2–0.5ms of the 10ms CPU cap.
+
+## Quotas (free tier)
+
+| resource | usage | limit |
+|---|---|---|
+| Worker requests | cron 1,440/day + visits/misses | 100,000/day |
+| KV reads/writes | poller only; writes ≈ edits/day | 100k / 1k per day |
+| CPU | ~0.5ms typical invocation | 10ms |
+| Subrequests | ≤3/invocation | 50 |
+| Wikimedia API | ~1.5k/day typical, UA + `maxlag=5` | — |
+
+## Failure modes
+
+- Upstream down: `stale-if-error` serves cache copies; no copy → 502 (30s).
+- Quota exhausted (1027): serving/polls pause until 00:00 UTC; first
+  poll after reset re-invalidates hot tags.
+- Renderer surprise: text-length guard (<40 chars → treat as empty);
+  new Worker version = new cache keys by default, so deploys bypass
+  stale-cache entries automatically.
+
+## Rollout status
+
+- [x] Spike: Workers Caching on workers.dev (MISS→HIT, tag purge evicts,
+      conditional 304 flow) — temp account, deleted after test
+- [x] TypeScript rebuild (`worker/src/*.ts`), 12/12 tests, `tsc` clean
+- [x] Local wrangler-dev verification (pull, 304, scheduled poll, 2003 page)
+- [x] Deployed directly over `wikinews` script 2026-12-25:
+      `wikinews.ford-red.workers.dev`, cache enabled, cron `* * * * *`,
+      KV registry namespace `wikinews-registry`
+- [x] Verified live: nav states, footer, 304 conditional, 2003 page,
+      future-date 404, compressed sizes (today 1,055B partial day;
+      full day ~3.6KB ≈ 3 segments)
+- Rollback: JS v1 bundle preserved at `worker/legacy/wikinews-v1.bundle.mjs`;
+  old KV namespace (page store) intentionally left intact. GitHub Pages
+  legacy site still published as further fallback.
+
+## Deploy notes
+
+Canonical: `cd worker && npx wrangler deploy` (config carries cache
+block, cron, KV binding). API/MCP upload also works: script metadata
+must include `compatibility_date: 2026-12-25`, `cache_options: {enabled: true}`
+(API field is `cache_options`, not wrangler's `cache`),
+the KV binding, then set schedules via
+`PUT …/workers/scripts/wikinews/schedules` with a bare array body
+`[{cron: "* * * * *"}]`, and enable the route via
+`POST …/scripts/wikinews/subdomain {enabled: true}` (omitting this
+causes error 1042 on workers.dev).
