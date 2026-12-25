@@ -92,7 +92,7 @@ function inline(text: string): string {
     if (m[1] !== undefined) {
       const display = (m[2] ?? m[1].replace(/_/g, " ")).replace(/'''|''/g, "");
       out += `<a href="https://en.wikipedia.org/wiki/${encodeWikiTarget(m[1])}">${esc(display)}</a>`;
-      plainBefore += display + " ";
+      plainBefore += display;
     } else {
       const label = (m[4] ?? m[3]).replace(/'''|''/g, "").trim();
       let aria = "";
@@ -101,7 +101,7 @@ function inline(text: string): string {
         if (ctx) aria = ` aria-label="${esc(`${label} — ${ctx}`)}"`;
       }
       out += `<a href="${esc(m[3])}"${aria}>${esc(label)}</a>`;
-      plainBefore += label + " ";
+      plainBefore += label;
     }
     last = m.index + m[0].length;
   }
