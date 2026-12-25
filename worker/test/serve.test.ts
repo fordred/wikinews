@@ -112,7 +112,8 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, new RegExp(`<h1 class="dt">${humanDate(yesterdayIso)}</h1>`));
       assert.match(body, /Updated 00:00 UTC · Source:/);
       assert.match(body, /Source: <a href="https:\/\/en\.wikipedia\.org\/wiki\/Portal:Current_events\//);
-      assert.match(body, /navigator\.serviceWorker\.register\("\/sw\.js"\)/);
+      assert.match(body, /navigator\.serviceWorker&&navigator\.serviceWorker\.register\(window\.trustedTypes\?trustedTypes\.createPolicy\("default",\{createScriptURL:/);
+      assert.match(body, /\.createScriptURL\("\/sw\.js"\)/);
       assert.equal(res.headers.get("cache-tag"), `wikinews,day-${yesterdayIso}`);
       const csp = res.headers.get("content-security-policy") ?? "";
       assert.match(csp, /default-src 'none'/);

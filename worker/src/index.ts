@@ -24,7 +24,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   // worker-src 'self' lets that script register /sw.js (script-src is the
   // fallback for workers, so 'unsafe-inline' alone blocked registration).
   "content-security-policy":
-    "default-src 'none'; script-src 'sha256-cBXKhET9ATCK0krT7Nm28gkVjemPF7RB7Wswm+xrQO8='; worker-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
+    "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
   "strict-transport-security": "max-age=31536000; includeSubDomains",
@@ -41,7 +41,11 @@ const CSS =
   "a{color:#0645ad}footer{margin-top:2em;font-size:.85em;opacity:.75}" +
   "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}a{color:#8ab4ff}}";
 
-const SW_REGISTER = `<script>navigator.serviceWorker&&navigator.serviceWorker.register("/sw.js")</script>`;
+// Trusted Types (require-trusted-types-for 'script') makes register() a
+// TrustedScriptURL sink, so the URL goes through a 'default' policy that
+// only accepts this origin's /sw.js; the string fallback covers browsers
+// without Trusted Types. Keep the CSP hash above in sync with the body.
+const SW_REGISTER = `<script>navigator.serviceWorker&&navigator.serviceWorker.register(window.trustedTypes?trustedTypes.createPolicy("default",{createScriptURL:s=>{const u=new URL(s,location.href);if(u.origin!==location.origin||u.pathname!=="/sw.js")throw new TypeError("blocked sw url");return u.href}}).createScriptURL("/sw.js"):"/sw.js")</script>`;
 
 function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: string, updatedTs?: string): string {
   const dayUrl = `https://en.wikipedia.org/wiki/${titleForIso(iso).replace(/ /g, "_")}`;
