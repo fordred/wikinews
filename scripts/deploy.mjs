@@ -129,6 +129,29 @@ const data = await resp.json();
 if (!resp.ok || !data.success) {
   throw new Error(`upload failed: ${JSON.stringify(data.errors ?? data).slice(0, 500)}`);
 }
+// Script-settings are not part of the upload metadata: an API upload without
+// them resets settings such as observability to defaults (observed live
+// 2026-12-25: observability/traces turned off by annotated script deploys).
+// Re-apply the config-declared settings after every upload.
+{
+  const settingsForm = new FormData();
+  settingsForm.append("settings", new Blob([JSON.stringify({
+    observability: {
+      enabled: true,
+      logs: { enabled: true, persist: true, invocation_logs: true },
+      traces: { enabled: true, persist: true, head_sampling_rate: 1 },
+    },
+  })], { type: "application/json" }));
+  const settingsResp = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/wikinews/script-settings`,
+    { method: "PATCH", headers: { Authorization: `Bearer ${token}` }, body: settingsForm },
+  );
+  const settingsData = await settingsResp.json();
+  if (!settingsResp.ok || !settingsData.success) {
+    throw new Error(`observability settings update failed: ${JSON.stringify(settingsData.errors ?? settingsData).slice(0, 500)}`);
+  }
+  console.log("observability settings applied (logs + traces @100%)");
+}
 const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
 const versionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? data.result?.id;
 console.log(`deployed version ${versionId} for git ${gitSha.slice(0, 9)} (${gitSubject})`);
