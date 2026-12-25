@@ -321,6 +321,20 @@ export default {
     ) {
       return new Response(null, { status: 302, headers: sec({ location: url.pathname }) });
     }
+    const googleFile = url.pathname.match(/^\/google[0-9A-Za-z]{10,80}\.html$/);
+    if (googleFile) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+      }
+      const filename = url.pathname.slice(1);
+      return new Response(request.method === "HEAD" ? null : `google-site-verification: ${filename}`, {
+        headers: sec({
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "public, max-age=300, s-maxage=300",
+          "cache-tag": "wikinews",
+        }),
+      });
+    }
     if (url.pathname === "/sw.js") {
       if (request.method !== "GET" && request.method !== "HEAD") {
         return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });

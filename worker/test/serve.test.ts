@@ -302,6 +302,17 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(fetchUrls.length, 0);
     });
 
+    await t.test("google verification file echoes its own filename", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const res = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/googleAbC123xYz9TokenValue.html"), env(), ctx,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), "google-site-verification: googleAbC123xYz9TokenValue.html");
+      assert.equal(fetchUrls.length, 0);
+    });
+
     await t.test("robots and sitemap routes", async () => {
       resetStub();
       const { ctx } = fakeCtx();
