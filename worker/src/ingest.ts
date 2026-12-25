@@ -74,7 +74,7 @@ type CacheCtx = ExecutionContext & {
   cache?: { purge: (o: { tags: string[] }) => Promise<unknown> };
 };
 
-async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<void> {
+export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<void> {
   try {
     await (ctx as CacheCtx).cache?.purge({ tags });
   } catch (e) {
@@ -133,6 +133,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       await env.KV.put(`rev:${iso}`, String(revid));
       tags.push(`day-${iso}`);
       if (iso >= yesterdayIso) tags.push("current");
+      if (iso === isoForDate(now)) tags.push("archive");
       changed++;
     }
   }

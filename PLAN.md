@@ -43,14 +43,31 @@ flowchart LR
   empty), `/YYMMDD`, `/YYYY-MM-DD` (optional `.html`). Range-validated
   (2002-01-01…tomorrow) before any upstream call; missing upstream
   pages 404 with 60s negative cache.
-- On miss/revalidation: one ids-only revid check; `If-None-Match` hit →
-  `304`; otherwise fetch wikitext, render, serve. HEAD skips content fetch.
-- Response: `Cache-Tag: day-<iso>` (+ `current` on `/`), `ETag: "<revid>"`,
+- On miss: single content fetch (returns revid too). Conditional
+  requests (`If-None-Match`) and HEAD use a cheap ids-only revid check
+  first → `304` when unchanged. HEAD skips content fetch.
+- Archive routes `/archive`, `/archive/YYYY`, `/archive/YYYY-MM`
+  (pure date math, long-cached, tagged `archive…`).
+- `POST /__admin/purge` — Bearer token stored in KV `admin:token`
+  (endpoint disabled when absent). Body: `{tags:[…]}`, `{days:[…]}`,
+  or `{}` (= all `wikinews`-tagged entries). Use after template/CSS
+  deploys, since cross-version caching otherwise serves old shells
+  until TTL.
+- Service worker at `/sw.js`: precaches `/` on install, then
+  stale-while-revalidate for same-origin GETs (repeat visits can be
+  0 packets). Registered from every page.
+- Hardening on all responses: CSP `default-src 'none'` (+ inline
+  style/script for SW registration), `nosniff`, `Referrer-Policy:
+  same-origin`; content in `<main>`, page date as `<h1>`.
+- Response: `Cache-Tag: wikinews,day-<iso>` (+ `current` on `/`),
+  `ETag: "<revid>"`,
   attribution footer (CC BY-SA). Nav at top: ← Yesterday, centered date,
   Tomorrow → (disabled when the adjacent page cannot exist yet).
 - TTLs: today `max-age=30, s-maxage=60, SWR 120, stale-if-error 86400`;
-  yesterday `300/300, SWR 3600`; historical `3600, SWR 86400,
-  stale-if-error 604800`. (Edge may strip `ETag`/`Cache-Tag` client-side;
+  yesterday `300/300, SWR 3600`; historical browser `max-age=300` with
+  edge `s-maxage=3600, SWR 86400, stale-if-error 604800`
+  (cross-version caching on, so deploys stay warm).
+  (Edge may strip `ETag`/`Cache-Tag` client-side;
   cache layer still revalidates correctly — observed.)
 
 ## Invalidation
@@ -96,6 +113,11 @@ CF isolate; busy poll invocation ~0.2–0.5ms of the 10ms CPU cap.
 - [x] Deployed directly over `wikinews` script 2026-12-25:
       `wikinews.ford-red.workers.dev`, cache enabled, cron `* * * * *`,
       KV registry namespace `wikinews-registry`
+- [x] Improvements 1–6 deployed (2026-12-25): single-fetch miss path,
+      `wikinews` all-tag + admin purge (proven live: wrong token 403,
+      correct token purge → MISS→HIT), archive routes, 27 tests green
+      (serve/poll/admin/archive paths), CSP/main/h1 hardening,
+      service worker served at `/sw.js`
 - [x] Verified live: nav states, footer, 304 conditional, 2003 page,
       future-date 404, compressed sizes (today 1,055B partial day;
       full day ~3.6KB ≈ 3 segments)

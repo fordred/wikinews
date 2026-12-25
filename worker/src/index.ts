@@ -1,17 +1,34 @@
-// Wikinews Worker (clean-slate pull architecture):
+// Wikinews Worker (pull architecture):
 // - Serving: Workers Caching in front; on miss/revalidation this handler
-//   pulls the day's wikitext from Wikipedia, renders minimal HTML, and
-//   returns it with Cache-Tag/ETag for the platform cache to store.
-// - Freshness: the scheduled handler (ingest.ts) invalidates changed
-//   days' tags within ~1 minute of a Wikipedia edit. No page storage.
+//   pulls the day's wikitext from Wikipedia (single content fetch on miss;
+//   revid-only check only for conditional requests), renders minimal HTML,
+//   and returns it with Cache-Tag/ETag for the platform cache to store.
+// - The scheduled handler (ingest.ts) invalidates changed days' tags
+//   within ~1 minute of a Wikipedia edit. No page storage.
+// - Routes: / (today), /YYMMDD, /YYYY-MM-DD, /archive[/YYYY[-MM]],
+//   /sw.js (service worker), POST /__admin/purge (token-gated).
 
 import { renderWikitext } from "./render.js";
-import { fetchContent, pollInvalidator, revidOnly, textLength } from "./ingest.js";
+import { fetchContent, pollInvalidator, purgeTags, revidOnly, textLength } from "./ingest.js";
 import { NAV_CSS, navHtml } from "./nav.js";
 import {
-  START_ISO, dateFromIso, isoForDate, parseRoute, titleForIso,
+  parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
+} from "./archive.js";
+import {
+  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, titleForIso,
 } from "./dates.js";
 import type { Env } from "./env.js";
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "content-security-policy":
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "same-origin",
+};
+
+function sec(headers: Record<string, string>): Record<string, string> {
+  return { ...headers, ...SECURITY_HEADERS };
+}
 
 const CSS =
   "body{font:16px/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}" +
@@ -19,18 +36,30 @@ const CSS =
   "a{color:#0645ad}footer{margin-top:2em;font-size:.85em;opacity:.75}" +
   "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}a{color:#8ab4ff}}";
 
+const SW_REGISTER = `<script>navigator.serviceWorker&&navigator.serviceWorker.register("/sw.js")</script>`;
+
 function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: string): string {
-  const d = dateFromIso(iso);
   const dayUrl = `https://en.wikipedia.org/wiki/${titleForIso(iso).replace(/ /g, "_")}`;
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="wikinews-revid" content="${revid}">` +
     `<title>Wikipedia news — ${iso}</title><style>${CSS}${NAV_CSS}</style></head>` +
-    `<body>${navHtml(iso, currentIso)}${bodyHtml}` +
+    `<body>${navHtml(iso, currentIso)}<main>${bodyHtml}</main>` +
     `<footer>Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
     `<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></footer>` +
-    `</body></html>`
+    `${SW_REGISTER}</body></html>`
+  );
+}
+
+function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string): string {
+  return (
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>${title} — Wikipedia news archive</title><style>${CSS}${NAV_CSS}</style></head>` +
+    `<body><nav><span>${leftHtml}</span><h1 class="dt">${title}</h1>` +
+    `<span class="next"><a href="/archive">Archive</a></span></nav>` +
+    `<main>${bodyHtml}</main>${SW_REGISTER}</body></html>`
   );
 }
 
@@ -39,13 +68,42 @@ const NOT_FOUND =
   `<meta name="viewport" content="width=device-width,initial-scale=1"><title>Not found</title>` +
   `<style>body{font:16px/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}` +
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
-  `<body><h1>Not found</h1><p>No news for that date.</p></body></html>`;
+  `<body><main><h1>Not found</h1><p>No news for that date.</p></main></body></html>`;
 
-function cacheControlFor(iso: string, todayIso: string): string {
+const SW_CACHE = "wikinews-v1";
+const SW_JS = `const CACHE = "${SW_CACHE}";
+self.addEventListener("install", (e) => {
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(["/"])).then(() => self.skipWaiting()));
+});
+self.addEventListener("activate", (e) => {
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)));
+    await self.clients.claim();
+  })());
+});
+self.addEventListener("fetch", (e) => {
+  const req = e.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin || url.pathname === "/sw.js" || url.pathname.startsWith("/__admin")) return;
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const cached = await cache.match(req, { ignoreSearch: true });
+    const network = fetch(req).then(async (res) => {
+      if (res.status === 200) await cache.put(req, res.clone());
+      return res;
+    }).catch(() => cached);
+    return cached || network;
+  })());
+});
+`;
+
+export function cacheControlFor(iso: string, todayIso: string): string {
   const hot = iso >= isoMinusDays(todayIso, 1);
   return hot
     ? "public, max-age=30, s-maxage=60, stale-while-revalidate=120, stale-if-error=86400"
-    : "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800";
+    : "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800";
 }
 
 function isoMinusDays(iso: string, days: number): string {
@@ -58,21 +116,125 @@ function ifNoneMatchMatches(header: string | null, etag: string): boolean {
   return header.split(",").some((t) => t.trim().replace(/^W\//, "") === etag);
 }
 
+function fnv1a(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16);
+}
+
+function handleArchive(request: Request, route: ArchiveRoute, todayIso: string): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+  }
+  let title: string;
+  let bodyHtml: string;
+  let leftHtml: string;
+  const tags = ["wikinews", "archive"];
+  if (route.kind === "index") {
+    title = "Archive";
+    bodyHtml = archiveIndexBody(todayIso);
+    leftHtml = `<a href="/">← Today</a>`;
+  } else if (route.kind === "year") {
+    title = String(route.year);
+    bodyHtml = archiveYearBody(route.year, todayIso);
+    leftHtml = `<a href="/archive">← Archive</a>`;
+    tags.push(`archive-${route.year}`);
+  } else {
+    title = `${MONTHS[route.month - 1]} ${route.year}`;
+    bodyHtml = archiveMonthBody(route.year, route.month, todayIso);
+    leftHtml = `<a href="/archive/${route.year}">← ${route.year}</a>`;
+    tags.push(`archive-${route.year}-${String(route.month).padStart(2, "0")}`);
+  }
+  const full = wrapArchivePage(title, bodyHtml, leftHtml);
+  const etag = `"a${fnv1a(full)}"`;
+  const headers = sec({
+    "content-type": "text/html; charset=utf-8",
+    etag,
+    "cache-control": "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800",
+    "cache-tag": tags.join(","),
+  });
+  if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(request.method === "HEAD" ? null : full, { headers });
+}
+
+async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  if (request.method !== "POST") {
+    return Response.json({ error: "method not allowed" }, { status: 405, headers: sec({}) });
+  }
+  let stored: string | null = null;
+  try {
+    stored = await env.KV.get("admin:token");
+  } catch {}
+  if (!stored) {
+    return Response.json({ error: "not found" }, { status: 404, headers: sec({}) });
+  }
+  const supplied =
+    (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "") ||
+    request.headers.get("x-admin-token") ||
+    "";
+  if (supplied !== stored) {
+    return Response.json({ error: "forbidden" }, { status: 403, headers: sec({}) });
+  }
+  let tags = ["wikinews"];
+  try {
+    const body = (await request.json()) as { tags?: unknown; days?: unknown } | null;
+    if (Array.isArray(body?.tags) && body.tags.length) {
+      tags = body.tags.filter((t): t is string => typeof t === "string").slice(0, 100);
+    } else if (Array.isArray(body?.days) && body.days.length) {
+      tags = body.days
+        .filter((d): d is string => typeof d === "string")
+        .map((d) => `day-${d}`)
+        .slice(0, 100);
+    }
+  } catch {}
+  if (!tags.length) tags = ["wikinews"];
+  await purgeTags(ctx, tags);
+  return Response.json({ purged: tags }, { headers: sec({}) });
+}
+
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/__admin/purge") {
+      return handleAdminPurge(request, env, ctx);
+    }
+    if (url.pathname === "/sw.js") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+      }
+      return new Response(request.method === "HEAD" ? null : SW_JS, {
+        headers: sec({
+          "content-type": "text/javascript; charset=utf-8",
+          "cache-control": "public, max-age=0, must-revalidate",
+          "cache-tag": "wikinews,sw",
+        }),
+      });
+    }
+
+    const todayIso = isoForDate(new Date());
+
+    const archiveRoute = parseArchiveRoute(url.pathname, todayIso);
+    if (archiveRoute) {
+      return handleArchive(request, archiveRoute, todayIso);
+    }
+
     const route = parseRoute(url.pathname);
     if (!route) {
       return new Response(NOT_FOUND, {
         status: 404,
-        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" },
+        headers: sec({ "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" }),
       });
     }
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+      return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
     }
 
-    const todayIso = isoForDate(new Date());
     const tomorrowIso = isoMinusDays(todayIso, -1);
     const yesterdayIso = isoMinusDays(todayIso, 1);
 
@@ -80,79 +242,80 @@ export default {
     if ("iso" in route && (route.iso < START_ISO || route.iso > tomorrowIso)) {
       return new Response(NOT_FOUND, {
         status: 404,
-        headers: {
+        headers: sec({
           "content-type": "text/html; charset=utf-8",
           "cache-control": "public, max-age=60",
-          "cache-tag": `day-${route.iso}`,
-        },
+          "cache-tag": `wikinews,day-${route.iso}`,
+        }),
       });
     }
 
-    const candidates: string[] =
-      "iso" in route ? [route.iso] : [todayIso, yesterdayIso];
+    const candidates: string[] = "iso" in route ? [route.iso] : [todayIso, yesterdayIso];
+    const conditional = request.headers.has("if-none-match");
     let upstreamFailed = false;
 
     for (const iso of candidates) {
       const title = titleForIso(iso);
-      let revid: number | null;
+      const tags = ["wikinews", `day-${iso}`, ...("home" in route ? ["current"] : [])];
       try {
-        revid = await revidOnly(title);
+        // Conditional requests (browser or platform revalidation) and HEAD
+        // use a cheap revid-only check first; plain misses go straight to
+        // the single content fetch, which also returns the revid.
+        if (conditional || request.method === "HEAD") {
+          const revid = await revidOnly(title);
+          if (revid === null) continue;
+          const etag = `"${revid}"`;
+          const headers = sec({
+            "content-type": "text/html; charset=utf-8",
+            etag,
+            "cache-control": cacheControlFor(iso, todayIso),
+            "cache-tag": tags.join(","),
+          });
+          if (conditional && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+            return new Response(null, { status: 304, headers });
+          }
+          if (request.method === "HEAD") {
+            return new Response(null, { headers });
+          }
+        }
+
+        const content = await fetchContent(title);
+        if (!content) continue;
+
+        const bodyHtml = renderWikitext(content.wikitext);
+        if (textLength(bodyHtml) < 40) continue; // day page created, no news yet
+
+        const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
+        const full = wrapPage(iso, content.revid, bodyHtml, currentForNav);
+        return new Response(full, {
+          headers: sec({
+            "content-type": "text/html; charset=utf-8",
+            etag: `"${content.revid}"`,
+            "cache-control": cacheControlFor(iso, todayIso),
+            "cache-tag": tags.join(","),
+          }),
+        });
       } catch (e) {
         upstreamFailed = true;
-        console.error("revid check failed", title, String(e).slice(0, 200));
+        console.error("upstream fetch failed", title, String(e).slice(0, 200));
         continue;
       }
-      if (revid === null) continue;
-
-      const tags = [`day-${iso}`, ...("home" in route ? ["current"] : [])];
-      const headers: Record<string, string> = {
-        "content-type": "text/html; charset=utf-8",
-        etag: `"${revid}"`,
-        "cache-control": cacheControlFor(iso, todayIso),
-        "cache-tag": tags.join(","),
-      };
-
-      if (ifNoneMatchMatches(request.headers.get("if-none-match"), `"${revid}"`)) {
-        return new Response(null, { status: 304, headers });
-      }
-      if (request.method === "HEAD") {
-        return new Response(null, { headers });
-      }
-
-      let content: { revid: number; wikitext: string } | null;
-      try {
-        content = await fetchContent(title);
-      } catch (e) {
-        upstreamFailed = true;
-        console.error("content fetch failed", title, String(e).slice(0, 200));
-        continue;
-      }
-      if (!content) continue;
-
-      const bodyHtml = renderWikitext(content.wikitext);
-      if (textLength(bodyHtml) < 40) continue; // day page created, no news yet
-
-      const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
-      const full = wrapPage(iso, content.revid, bodyHtml, currentForNav);
-      return new Response(full, {
-        headers: { ...headers, etag: `"${content.revid}"` },
-      });
     }
 
     if (upstreamFailed) {
       return new Response("Upstream unavailable", {
         status: 502,
-        headers: { "cache-control": "public, max-age=30", "cache-tag": "current" },
+        headers: sec({ "cache-control": "public, max-age=30", "cache-tag": "wikinews,current" }),
       });
     }
     const missIso = "iso" in route ? route.iso : todayIso;
     return new Response(NOT_FOUND, {
       status: 404,
-      headers: {
+      headers: sec({
         "content-type": "text/html; charset=utf-8",
         "cache-control": "public, max-age=60",
-        "cache-tag": `day-${missIso}`,
-      },
+        "cache-tag": `wikinews,day-${missIso}`,
+      }),
     });
   },
 

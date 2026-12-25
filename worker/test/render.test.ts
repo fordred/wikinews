@@ -85,6 +85,13 @@ test("parseRoute accepts home, short and long dates, rejects junk", () => {
   assert.equal(parseRoute("/feed.xml"), null);
 });
 
+test("2010 format renders", () => {
+  const html = renderWikitext(contentOf("2010 June 15"));
+  assert.ok(html.length > 3000);
+  assert.ok((html.match(/<a href=/g) || []).length > 20);
+  assert.ok(!html.includes("{{"));
+});
+
 test("allDayIsos spans the archive start (2002)", () => {
   const all = [...allDayIsos(new Date(Date.UTC(2002, 0, 3)))];
   assert.deepEqual(all, ["2002-01-01", "2002-01-02", "2002-01-03"]);

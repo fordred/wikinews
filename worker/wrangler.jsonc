@@ -4,7 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-25",
   "cache": {
-    "enabled": true
+    "enabled": true,
+    "cross_version_cache": true
   },
   "triggers": {
     "crons": ["* * * * *"]

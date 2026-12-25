@@ -4,7 +4,8 @@ import { START_ISO, dateFromIso, humanDate, isoForDate, slugForIso } from "./dat
 
 export const NAV_CSS =
   "nav{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px;margin:0 0 14px}" +
-  "nav .dt{font-weight:600;text-align:center}nav .next{text-align:right}nav [aria-disabled]{opacity:.45}";
+  "nav .dt{font-weight:600;text-align:center}nav .next{text-align:right}nav [aria-disabled]{opacity:.45}" +
+  "nav h1{font-size:1em;margin:0}";
 
 /** Tomorrow is disabled while its page does not exist yet (next > current);
  * Yesterday is disabled before the archive start. */
@@ -20,5 +21,5 @@ export function navHtml(iso: string, currentIso: string): string {
     next <= currentIso
       ? `<a href="/${slugForIso(next)}">Tomorrow →</a>`
       : `<span aria-disabled="true">Tomorrow →</span>`;
-  return `<nav><span>${prevHtml}</span><span class="dt">${humanDate(iso)}</span><span class="next">${nextHtml}</span></nav>`;
+  return `<nav><span>${prevHtml}</span><h1 class="dt">${humanDate(iso)}</h1><span class="next">${nextHtml}</span></nav>`;
 }
