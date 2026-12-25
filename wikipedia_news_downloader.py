@@ -36,8 +36,8 @@ def create_requests_session() -> requests.Session:
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36"
-            )
-        }
+            ),
+        },
     )
     retry_strategy = Retry(
         total=RETRY_MAX_ATTEMPTS,
@@ -201,12 +201,12 @@ def parse_jekyll_post(file_content: str) -> tuple[dict[str, str], str]:
     Returns a tuple containing a dictionary of the front matter and the post body as a string.
     """
     # Regex to match front matter and content
-    match = re.match(r"---\s*\n(.*?)\n---\s*\n(.*)", file_content, re.S)
+    match = re.match(r"---\s*\n(.*?)\n---\s*\n(.*)", file_content, re.DOTALL)
     if not match:
         return {}, file_content  # No front matter found
 
     front_matter_str, content = match.groups()
-    front_matter = {}
+    front_matter: dict[str, str] = {}
     for line in front_matter_str.split("\n"):
         if ":" in line:
             key, value = line.split(":", 1)
@@ -228,7 +228,7 @@ def save_news(date: datetime, markdown_body: str, output_dir: str, logger: loggi
     if not is_publishable and not markdown_path.exists():
         logger.warning(
             f"Markdown for {date.strftime('%Y-%m-%d')} is too short and file does not exist. "
-            "Skipping save to avoid creating an empty post."
+            "Skipping save to avoid creating an empty post.",
         )
         return
 
@@ -244,8 +244,8 @@ def save_news(date: datetime, markdown_body: str, output_dir: str, logger: loggi
             else:
                 logger.info(f"Content for {date.strftime('%Y-%m-%d')} has changed. Updating last_modified_at.")
                 last_modified_at = datetime.now().strftime("%Y-%m-%d %H:%M")
-        except Exception as e:
-            logger.error(f"Could not read or parse existing file {markdown_path}: {e}. Overwriting.")
+        except Exception:
+            logger.exception(f"Could not read or parse existing file {markdown_path}. Overwriting.")
             last_modified_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     else:
         logger.info(f"New post for {date.strftime('%Y-%m-%d')}. Setting last_modified_at.")
@@ -294,7 +294,7 @@ def generate_jekyll_content(
             "",
             "",
             "",
-        ]
+        ],
     )
 
     # Combine front matter and content (use empty body if not published)
