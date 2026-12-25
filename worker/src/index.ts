@@ -27,7 +27,9 @@ const SECURITY_HEADERS: Record<string, string> = {
     "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
-  "strict-transport-security": "max-age=31536000; includeSubDomains",
+  // preload is inert until ford-red.workers.dev is submitted to the browser
+  // preload lists (hstspreload.org); token present declares intent.
+  "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
   "cross-origin-opener-policy": "same-origin",
 };
 
