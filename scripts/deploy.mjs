@@ -72,6 +72,7 @@ const metadata = {
   main_module: "worker.mjs",
   compatibility_date: config.compatibility_date ?? "2026-12-25",
   cache_options: { enabled: true, cross_version_cache: true },
+  placement: { mode: "smart" },
   bindings: [
     { type: "kv_namespace", name: "KV", namespace_id: kvId },
     { type: "secret_text", name: "ADMIN_TOKEN", text: adminToken },
@@ -135,14 +136,13 @@ if (!resp.ok || !data.success) {
 // Re-apply the config-declared settings after every upload.
 {
   await api("PATCH", `/accounts/${accountId}/workers/scripts/wikinews/script-settings`, {
-    placement: { mode: "smart" },
     observability: {
       enabled: true,
       issues: { enabled: true },
       traces: { enabled: true, head_sampling_rate: 1 },
     },
   });
-  console.log("observability + issues settings and smart placement applied");
+  console.log("observability + issues settings applied");
 }
 const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
 const versionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? data.result?.id;
