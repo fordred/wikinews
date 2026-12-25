@@ -144,12 +144,21 @@ CF isolate; busy poll invocation ~0.2–0.5ms of the 10ms CPU cap.
 
 ## Deploy notes
 
-Canonical: `cd worker && npx wrangler deploy` (config carries cache
-block, cron, KV binding). API/MCP upload also works: script metadata
-must include `compatibility_date: 2026-12-25`, `cache_options: {enabled: true}`
-(API field is `cache_options`, not wrangler's `cache`),
-the KV binding and a `secret_text` `ADMIN_TOKEN` binding, then set schedules via
+Preferred: `ADMIN_TOKEN=... node scripts/deploy.mjs` — bundles via
+esbuild and uploads via API with `workers/commit_sha` +
+`workers/message` version annotations (git SHA + subject), so every
+deployment records its source commit. Auth: `CLOUDFLARE_API_TOKEN` env
+or the wrangler OAuth token from `wrangler login`. `--dry-run` prints
+the exact metadata without uploading.
+
+`cd worker && npx wrangler deploy` also works (config carries cache
+block, cron, KV binding, `secrets.required`) but does **not** set
+commit annotations for local deploys (verified 2026-12-25, even with
+`GITHUB_ACTIONS=true`/`GITHUB_SHA` env set) — versions then carry only
+`workers/triggered_by`. Schedules and the workers.dev route are
+separate resources that persist across uploads; if creating them fresh:
 `PUT …/workers/scripts/wikinews/schedules` with a bare array body
 `[{cron: "* * * * *"}]`, and enable the route via
 `POST …/scripts/wikinews/subdomain {enabled: true}` (omitting this
-causes error 1042 on workers.dev).
+causes error 1042 on workers.dev). API upload metadata gotcha: the field
+is `cache_options`, not wrangler's `cache`.
