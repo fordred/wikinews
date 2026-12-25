@@ -54,7 +54,8 @@ export async function fetchContent(
 }
 
 export function textLength(html: string): number {
-  // codeql[js/incomplete-multi-character-sanitization] -- length estimate only, never used as output; rendered output is escaped in render.ts
+  // Length estimate only, never used as output; rendered output is escaped in render.ts.
+  // codeql[js/incomplete-multi-character-sanitization]
   return html.replace(/<[^>]+>/g, "").replace(/&[a-z]+;/g, " ").trim().length;
 }
 
