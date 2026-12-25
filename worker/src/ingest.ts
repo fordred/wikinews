@@ -7,11 +7,12 @@
 // written by the poller when a revid actually changes.
 
 import { filterDayChanges, type RcEvent } from "./render.js";
-import { isoForDate, isoFromTitle, titleForDate } from "./dates.js";
+import { isoForDate, isoFromTitle, slugForIso, titleForDate } from "./dates.js";
 import type { Env } from "./env.js";
 
 const API = "https://en.wikipedia.org/w/api.php";
 const UA = "wikinews-worker/2.0 (https://github.com/fordred/wikinews; ford.red@gmail.com)";
+const SITE_ORIGIN = "https://wikinews.ford-red.workers.dev";
 
 interface WikiPage {
   title: string;
@@ -42,18 +43,25 @@ export async function revidOnly(title: string): Promise<number | null> {
 /** Full wikitext + revid for one day title, or null if it does not exist. */
 export async function fetchContent(
   title: string,
-): Promise<{ revid: number; wikitext: string } | null> {
+): Promise<{ revid: number; wikitext: string; timestamp: string } | null> {
   const data = await apiJson(
     `action=query&prop=revisions&rvslots=main&rvprop=content%7Cids%7Ctimestamp&titles=${encodeURIComponent(title)}`,
   );
   const rev = data.query?.pages?.[0]?.revisions?.[0];
   const wikitext = rev?.slots?.main?.content;
   if (!rev || wikitext === undefined) return null;
-  return { revid: rev.revid, wikitext };
+  return { revid: rev.revid, wikitext, timestamp: rev.timestamp ?? "" };
 }
 
 export function textLength(html: string): number {
-  return html.replace(/<[^>]+>/g, "").replace(/&[a-z]+;/g, " ").trim().length;
+  // Rough text-length estimate for the empty-page guard only; not a
+  // sanitizer (rendered output is escaped in render.ts).
+  let n = 0;
+  for (const part of html.split("<")) {
+    const gt = part.indexOf(">");
+    n += (gt === -1 ? part : part.slice(gt + 1)).length;
+  }
+  return n;
 }
 
 async function latestRevids(titles: string[]): Promise<Map<string, number | null>> {
@@ -116,6 +124,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   }
 
   const tags: string[] = [];
+  const warmIsos: string[] = [];
   let changed = 0;
   for (const [title, revid] of latest) {
     const iso = isoFromTitle(title);
@@ -132,12 +141,55 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
     if (reg !== revid) {
       await env.KV.put(`rev:${iso}`, String(revid));
       tags.push(`day-${iso}`);
-      if (iso >= yesterdayIso) tags.push("current");
-      if (iso === isoForDate(now)) tags.push("archive");
+      if (iso >= yesterdayIso) {
+        tags.push("current");
+        warmIsos.push(iso);
+      }
+      if (iso === isoForDate(now)) tags.push("archive", "sitemap");
       changed++;
     }
   }
   const uniqueTags = [...new Set(tags)];
-  if (uniqueTags.length) await purgeTags(ctx, uniqueTags);
-  return { kind: "poll", rcEvents: rcCount, checked: latest.size, changed, purgedTags: uniqueTags.length };
+  if (uniqueTags.length) {
+    // ctx.cache.purge from the scheduled handler does not reliably evict
+    // entries in other PoPs (observed live 2026-12-25), so purge via the
+    // admin endpoint in fetch context (self-fetch) when a token is set.
+    let purgedViaEndpoint = false;
+    const token = env.ADMIN_TOKEN ?? "";
+    if (token) {
+      try {
+        const r = await fetch(`${SITE_ORIGIN}/__admin/purge`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "user-agent": UA },
+          body: JSON.stringify({ tags: uniqueTags }),
+        });
+        await r.text();
+        purgedViaEndpoint = r.ok;
+        if (!r.ok) console.error("purge endpoint failed", r.status);
+      } catch (e) {
+        console.error("purge endpoint failed", String(e).slice(0, 200));
+      }
+    }
+    if (!purgedViaEndpoint) await purgeTags(ctx, uniqueTags);
+  }
+  if (changed > 0) {
+    try {
+      await env.KV.put(
+        "meta:lastpoll",
+        JSON.stringify({ at: new Date().toISOString(), changed, checked: latest.size, rcEvents: rcCount, purgedTags: uniqueTags.length }),
+      );
+    } catch {}
+  }
+  // Warm the purged hot pages so the first visitor after an edit hits cache
+  // instead of paying the upstream pull. Self-fetch invokes our own fetch
+  // handler, whose response the platform stores.
+  for (const iso of warmIsos.slice(0, 2)) {
+    try {
+      const r = await fetch(`${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });
+      await r.text();
+    } catch (e) {
+      console.error("warm failed", iso, String(e).slice(0, 200));
+    }
+  }
+  return { kind: "poll", rcEvents: rcCount, checked: latest.size, changed, purgedTags: uniqueTags.length, warmed: Math.min(warmIsos.length, 2) };
 }

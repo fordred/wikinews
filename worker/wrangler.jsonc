@@ -2,13 +2,24 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "wikinews",
   "main": "src/index.ts",
+  "preview_urls": false,
   "compatibility_date": "2026-12-25",
   "cache": {
     "enabled": true,
     "cross_version_cache": true
   },
+  "placement": {
+    "mode": "smart"
+  },
   "secrets": {
     "required": ["ADMIN_TOKEN"]
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
   },
   "triggers": {
     "crons": ["* * * * *"]
