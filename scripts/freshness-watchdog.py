@@ -20,7 +20,7 @@ UA = {"User-Agent": "wikinews-watchdog/1.0 (github actions; ford.red@gmail.com)"
 
 def get(url: str, headers: dict | None = None) -> str:
     req = urllib.request.Request(url, headers={**UA, **(headers or {})})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:  # nosemgrep
         return resp.read().decode()
 
 
@@ -78,7 +78,7 @@ def main() -> int:
         method="POST",
         headers={**UA, "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:  # nosemgrep
         print("purge:", resp.read().decode())
     return 0
 

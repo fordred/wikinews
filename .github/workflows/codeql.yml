@@ -30,6 +30,10 @@ jobs:
             build-mode: none
 
     steps:
+      - uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+
       - name: Checkout repository
         uses: actions/checkout@v5
 
