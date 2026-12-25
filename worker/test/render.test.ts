@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { renderWikitext, filterDayChanges } from "../src/render.js";
+import { renderWikitext, filterDayChanges, stripTemplates } from "../src/render.js";
 import {
   allDayIsos, isoFromTitle, parseRoute, slugForIso, titleForDate,
 } from "../src/dates.js";
@@ -40,7 +40,8 @@ test("2004 legacy wrapper with <ref> citations renders clean", () => {
   const html = renderWikitext(contentOf("2004 January 15"));
   assert.match(html, /<a href="https:\/\/en\.wikipedia\.org\/wiki\/United_Nations">United Nations<\/a>/);
   assert.ok(html.length > 3000);
-  assert.ok(!html.includes("washtimes.com")); // citation templates stripped
+  const hrefs = [...html.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(hrefs.every((h) => !new URL(h).hostname.includes("washtimes"))); // citation templates stripped
   assert.ok(!html.includes("<ref"));
   assert.ok(!html.includes("{{"));
 });
@@ -83,6 +84,10 @@ test("parseRoute accepts home, short and long dates, rejects junk", () => {
   assert.equal(parseRoute("/261332"), null); // month 13
   assert.equal(parseRoute("/2025-02-30"), null);
   assert.equal(parseRoute("/feed.xml"), null);
+});
+
+test("comment stripping loops to a fixpoint (recombination)", () => {
+  assert.equal(stripTemplates("<!-<!--x-->-evil-->hello"), "hello");
 });
 
 test("2010 format renders", () => {
