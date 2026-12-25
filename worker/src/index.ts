@@ -71,7 +71,7 @@ const NOT_FOUND =
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
   `<body><main><h1>Not found</h1><p>No news for that date.</p></main></body></html>`;
 
-const SW_CACHE = "wikinews-v1";
+const SW_CACHE = "wikinews-v2";
 const SW_JS = `const CACHE = "${SW_CACHE}";
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(["/"])).then(() => self.skipWaiting()));
@@ -96,6 +96,7 @@ self.addEventListener("fetch", (e) => {
       else if (res.status === 404 || res.status === 410) await cache.delete(req);
       return res;
     }).catch(() => cached);
+    if (req.mode === "navigate") return network;
     return cached || network;
   })());
 });

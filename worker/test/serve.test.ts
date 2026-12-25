@@ -295,9 +295,10 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(res.status, 200);
       assert.match(res.headers.get("content-type") ?? "", /javascript/);
       const body = await res.text();
-      assert.match(body, /wikinews-v1/);
+      assert.match(body, /wikinews-v2/);
       assert.match(body, /addEventListener\("fetch"/);
       assert.match(body, /cache\.delete/);
+      assert.match(body, /"navigate"/);
       assert.equal(fetchUrls.length, 0);
     });
 
