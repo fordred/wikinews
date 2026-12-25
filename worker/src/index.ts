@@ -176,9 +176,10 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
       { status: auth.status, headers: sec({}) },
     );
   }
-  let tags = ["wikinews"];
+  let tags: string[] = [];
+  let urls: string[] = [];
   try {
-    const body = (await request.json()) as { tags?: unknown; days?: unknown } | null;
+    const body = (await request.json()) as { tags?: unknown; days?: unknown; urls?: unknown } | null;
     if (Array.isArray(body?.tags) && body.tags.length) {
       tags = body.tags.filter((t): t is string => typeof t === "string").slice(0, 100);
     } else if (Array.isArray(body?.days) && body.days.length) {
@@ -187,12 +188,26 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
         .map((d) => `day-${d}`)
         .slice(0, 100);
     }
+    if (Array.isArray(body?.urls) && body.urls.length) {
+      const origin = new URL(request.url).origin;
+      urls = body.urls
+        .filter((u): u is string => typeof u === "string")
+        .map((u) => (u.startsWith("/") ? `${origin}${u}` : u))
+        .slice(0, 100);
+    }
   } catch (e) {
     console.error("admin purge: invalid JSON body, defaulting to wikinews tag", String(e).slice(0, 200));
   }
-  if (!tags.length) tags = ["wikinews"];
-  await purgeTags(ctx, tags);
-  return Response.json({ purged: tags }, { headers: sec({}) });
+  if (!tags.length && !urls.length) tags = ["wikinews"];
+  if (tags.length) await purgeTags(ctx, tags);
+  if (urls.length) {
+    try {
+      await (ctx as ExecutionContext & { cache?: { purge: (o: { urls: string[] }) => Promise<unknown> } }).cache?.purge({ urls });
+    } catch (e) {
+      console.error("admin purge by URL failed", String(e).slice(0, 200));
+    }
+  }
+  return Response.json({ purged: tags, purgedUrls: urls }, { headers: sec({}) });
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -330,7 +345,7 @@ export default {
       return new Response(request.method === "HEAD" ? null : `google-site-verification: ${filename}`, {
         headers: sec({
           "content-type": "text/html; charset=utf-8",
-          "cache-control": "public, max-age=300, s-maxage=300",
+          "cache-control": "public, max-age=0, s-maxage=0, must-revalidate",
           "cache-tag": "wikinews",
         }),
       });

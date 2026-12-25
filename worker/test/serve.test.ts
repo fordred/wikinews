@@ -33,15 +33,17 @@ class FakeKV {
 
 function fakeCtx() {
   const purges: string[][] = [];
+  const calls: unknown[] = [];
   const ctx = {
     waitUntil() {},
     cache: {
-      purge: async ({ tags }: { tags: string[] }) => {
-        purges.push([...tags]);
+      purge: async (arg: { tags: string[] } | { urls: string[] }) => {
+        calls.push(arg);
+        if ("tags" in arg) purges.push([...arg.tags]);
       },
     },
   };
-  return { ctx: ctx as never, purges };
+  return { ctx: ctx as never, purges, calls };
 }
 
 const todayIso = isoForDate(new Date());
@@ -183,7 +185,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
     await t.test("admin purge requires the env token", async () => {
       resetStub();
       const authedEnv = { KV: new FakeKV(), ADMIN_TOKEN: "test-token" } as never;
-      const { ctx, purges } = fakeCtx();
+      const { ctx, purges, calls } = fakeCtx();
       const wrong = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
           method: "POST", headers: { authorization: "Bearer wrong", "content-type": "application/json" },
@@ -203,6 +205,16 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(ok.status, 200);
       assert.deepEqual(purges, [[`day-${yesterdayIso}`]]);
+
+      const byUrl = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
+          method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+          body: JSON.stringify({ urls: ["/googleafbb60b7ad5d4da7.html"] }),
+        }),
+        authedEnv, ctx,
+      );
+      assert.equal(byUrl.status, 200);
+      assert.deepEqual(calls[calls.length - 1], { urls: ["https://wikinews.ford-red.workers.dev/googleafbb60b7ad5d4da7.html"] });
 
       const noToken = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
@@ -310,6 +322,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(res.status, 200);
       assert.equal(await res.text(), "google-site-verification: googleAbC123xYz9TokenValue.html");
+      assert.match(res.headers.get("cache-control") ?? "", /max-age=0/);
       assert.equal(fetchUrls.length, 0);
     });
 
