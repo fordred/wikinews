@@ -114,7 +114,15 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /Source: <a href="https:\/\/en\.wikipedia\.org\/wiki\/Portal:Current_events\//);
       assert.match(body, /navigator\.serviceWorker\.register\("\/sw\.js"\)/);
       assert.equal(res.headers.get("cache-tag"), `wikinews,day-${yesterdayIso}`);
-      assert.match(res.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+      const csp = res.headers.get("content-security-policy") ?? "";
+      assert.match(csp, /default-src 'none'/);
+      assert.match(csp, /worker-src 'self'/);
+      assert.match(csp, /script-src 'sha256-/);
+      assert.doesNotMatch(csp, /script-src 'unsafe-inline'/);
+      assert.match(csp, /require-trusted-types-for 'script'/);
+      assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=31536000/);
+      assert.equal(res.headers.get("cross-origin-opener-policy"), "same-origin");
+      assert.match(body, /<meta name="description" content="News for /);
     });
 
     await t.test("query strings canonical-redirect without upstream calls", async () => {

@@ -15,15 +15,20 @@ import {
   buildSitemap, parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
 } from "./archive.js";
 import {
-  MONTHS, START_ISO, dateFromIso, isoForDate, parseRoute, titleForIso,
+  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, titleForIso,
 } from "./dates.js";
 import type { Env } from "./env.js";
 
 const SECURITY_HEADERS: Record<string, string> = {
+  // script-src hash = sha256 of the SW_REGISTER inline script body below;
+  // worker-src 'self' lets that script register /sw.js (script-src is the
+  // fallback for workers, so 'unsafe-inline' alone blocked registration).
   "content-security-policy":
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; script-src 'sha256-cBXKhET9ATCK0krT7Nm28gkVjemPF7RB7Wswm+xrQO8='; worker-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+  "cross-origin-opener-policy": "same-origin",
 };
 
 function sec(headers: Record<string, string>): Record<string, string> {
@@ -32,7 +37,7 @@ function sec(headers: Record<string, string>): Record<string, string> {
 
 const CSS =
   "body{font:16px/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}" +
-  "h4{margin:1em 0 .3em}ul{margin:.2em 0;padding-left:1.4em}li{margin:.3em 0}" +
+  "h2{font-size:1em;margin:1em 0 .3em}ul{margin:.2em 0;padding-left:1.4em}li{margin:.3em 0}" +
   "a{color:#0645ad}footer{margin-top:2em;font-size:.85em;opacity:.75}" +
   "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}a{color:#8ab4ff}}";
 
@@ -45,6 +50,7 @@ function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: stri
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="wikinews-revid" content="${revid}">` +
+    `<meta name="description" content="News for ${humanDate(iso)} from Wikipedia's Portal:Current events, with links to sources.">` +
     `<title>Wikipedia news — ${iso}</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body>${navHtml(iso, currentIso)}<main>${bodyHtml}</main>` +
     `<footer>${updated}Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
@@ -57,6 +63,7 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string): str
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<meta name="description" content="Archive of Wikipedia Portal:Current events day pages, listed by year and month.">` +
     `<title>${title} — Wikipedia news archive</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body><nav><span>${leftHtml}</span><h1 class="dt">${title}</h1>` +
     `<span class="next"><a href="/archive">Archive</a></span></nav>` +
@@ -66,7 +73,7 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string): str
 
 const NOT_FOUND =
   `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
-  `<meta name="viewport" content="width=device-width,initial-scale=1"><title>Not found</title>` +
+  `<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="No Wikipedia news page exists for that date."><title>Not found</title>` +
   `<style>body{font:16px/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}` +
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
   `<body><main><h1>Not found</h1><p>No news for that date.</p></main></body></html>`;

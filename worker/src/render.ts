@@ -65,17 +65,43 @@ function encodeWikiTarget(target: string): string {
   return encodeURIComponent(target.trim().replace(/ /g, "_"));
 }
 
+/** Accessible-name context for source links whose visible text is just the
+ * publisher ("(Al Jazeera)"): the last sentence before the link, so repeated
+ * source names point at distinguishable stories (Lighthouse identical-links). */
+function linkContext(plainBefore: string): string {
+  const flat = plainBefore.replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  const sentences = flat.split(/(?<=[.!?])\s+/);
+  let ctx = sentences[sentences.length - 1] ?? flat;
+  if (ctx.length > 180) {
+    ctx = ctx.slice(0, 180).replace(/\s+\S*$/, "");
+  } else if (ctx.length < 40 && flat.length > ctx.length) {
+    ctx = flat.length > 180 ? flat.slice(-180).replace(/^\S*\s/, "") : flat;
+  }
+  return ctx;
+}
+
 function inline(text: string): string {
   let out = "";
   let last = 0;
+  let plainBefore = "";
   for (const m of text.matchAll(LINK_RE)) {
-    out += emphasis(esc(text.slice(last, m.index)));
+    const chunk = text.slice(last, m.index);
+    out += emphasis(esc(chunk));
+    plainBefore += chunk.replace(/'''|''/g, "") + " ";
     if (m[1] !== undefined) {
       const display = (m[2] ?? m[1].replace(/_/g, " ")).replace(/'''|''/g, "");
       out += `<a href="https://en.wikipedia.org/wiki/${encodeWikiTarget(m[1])}">${esc(display)}</a>`;
+      plainBefore += display + " ";
     } else {
       const label = (m[4] ?? m[3]).replace(/'''|''/g, "").trim();
-      out += `<a href="${esc(m[3])}">${esc(label)}</a>`;
+      let aria = "";
+      if (m[4] !== undefined && label.length <= 40) {
+        const ctx = linkContext(plainBefore);
+        if (ctx) aria = ` aria-label="${esc(`${label} — ${ctx}`)}"`;
+      }
+      out += `<a href="${esc(m[3])}"${aria}>${esc(label)}</a>`;
+      plainBefore += label + " ";
     }
     last = m.index + m[0].length;
   }
@@ -171,21 +197,21 @@ export function renderWikitext(wt: string): string {
     if (bold) {
       setDepth(0);
       closeLi();
-      out.push(`<h4>${inline(bold[1])}</h4>`);
+      out.push(`<h2>${inline(bold[1])}</h2>`);
       continue;
     }
     const eqText = eqHeading(line);
     if (eqText !== null) {
       setDepth(0);
       closeLi();
-      out.push(`<h4>${inline(eqText)}</h4>`);
+      out.push(`<h2>${inline(eqText)}</h2>`);
       continue;
     }
     const semi = line.match(/^;([^:]+)$/);
     if (semi) {
       setDepth(0);
       closeLi();
-      out.push(`<h4>${inline(semi[1].trim())}</h4>`);
+      out.push(`<h2>${inline(semi[1].trim())}</h2>`);
       continue;
     }
     const item = line.match(LIST_RE);

@@ -14,25 +14,39 @@ const contentOf = (suffix: string): string =>
 
 test("modern format renders headings, nested lists and links", () => {
   const html = renderWikitext(contentOf("2026 December 24"));
-  assert.match(html, /<h4>Armed conflicts and attacks<\/h4>/);
+  assert.match(html, /<h2>Armed conflicts and attacks<\/h2>/);
   assert.match(html, /<a href="https:\/\/en\.wikipedia\.org\/wiki\/Middle_Eastern_crisis_/);
-  assert.match(html, /<a href="https:\/\/english\.aawsat\.com\/[^"]+">\(Asharq al-Awsat\)<\/a>/);
+  assert.match(html, /<a href="https:\/\/english\.aawsat\.com\/[^"]+"(?: aria-label="\(Asharq al-Awsat\) — [^"]+")?>\(Asharq al-Awsat\)<\/a>/);
   assert.ok((html.match(/<a href=/g) || []).length >= 70);
   assert.ok(!html.includes("{{"));
   assert.ok(!html.includes("<!--"));
   assert.ok(!html.includes("[watch]"));
 });
 
+test("repeated source links get story-context aria-labels", () => {
+  const html = renderWikitext(
+    "'''News'''\n" +
+    "* Drone strikes hit vehicles in Iraq overnight. [https://www.aljazeera.com/news/1 (Al Jazeera)]\n" +
+    "* A bomb kills ten people at a funeral in Pakistan. [https://www.aljazeera.com/news/2 (Al Jazeera)]\n",
+  );
+  assert.match(html, /<h2>News<\/h2>/);
+  const labels = [...html.matchAll(/aria-label="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(labels.length, 2);
+  assert.notEqual(labels[0], labels[1]);
+  assert.match(labels[0] ?? "", /^\(Al Jazeera\) — Drone strikes hit vehicles in Iraq overnight\.$/);
+  assert.match(labels[1] ?? "", /^\(Al Jazeera\) — A bomb kills ten people at a funeral in Pakistan\.$/);
+});
+
 test("legacy |content= wrapper (Jan 2025) renders non-empty", () => {
   const html = renderWikitext(contentOf("2025 January 15"));
-  assert.match(html, /<h4>Armed conflicts and attacks<\/h4>/);
+  assert.match(html, /<h2>Armed conflicts and attacks<\/h2>/);
   assert.ok(html.length > 5000);
   assert.ok((html.match(/<a href=/g) || []).length >= 100);
 });
 
 test("2015 semicolon headings render", () => {
   const html = renderWikitext(contentOf("2015 September 19"));
-  assert.match(html, /<h4>Armed conflicts and attacks<\/h4>/);
+  assert.match(html, /<h2>Armed conflicts and attacks<\/h2>/);
   assert.ok(html.length > 5000);
 });
 
@@ -103,7 +117,7 @@ test("stripRefs removes ref tags and content linearly", () => {
 
 test("equals headings render via manual parser", () => {
   const html = renderWikitext("== December 25, 2026 ==\n* item one is here now\n");
-  assert.match(html, /<h4>December 25, 2026<\/h4>/);
+  assert.match(html, /<h2>December 25, 2026<\/h2>/);
 });
 
 test("2010 format renders", () => {
