@@ -188,7 +188,9 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         "meta:lastpoll",
         JSON.stringify({ at: new Date().toISOString(), changed, checked: latest.size, rcEvents: rcCount, purgedTags: uniqueTags.length }),
       );
-    } catch {}
+    } catch (e) {
+      console.error("lastpoll store failed", String(e).slice(0, 200));
+    }
   }
   // Warm the purged hot pages so the first visitor after an edit hits cache
   // instead of paying the upstream pull. Self-fetch invokes our own fetch

@@ -1,7 +1,6 @@
 // Minimal MediaWiki wikitext -> HTML renderer for Portal:Current events day pages.
 // Pure function, no I/O. Designed for the Workers 10ms CPU budget: single pass over lines.
 
-const COMMENT_RE = /<!--[\s\S]*?-->/g;
 const TEMPLATE_RE = /\{\{[^{}]*\}\}/g;
 function stripRefs(wt: string): string {
   // Linear scan (no regex backtracking): drop <ref...> tags and their

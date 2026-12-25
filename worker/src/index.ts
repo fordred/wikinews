@@ -15,7 +15,7 @@ import {
   buildSitemap, parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
 } from "./archive.js";
 import {
-  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, titleForIso,
+  MONTHS, START_ISO, dateFromIso, isoForDate, parseRoute, titleForIso,
 } from "./dates.js";
 import type { Env } from "./env.js";
 
@@ -187,7 +187,9 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
         .map((d) => `day-${d}`)
         .slice(0, 100);
     }
-  } catch {}
+  } catch (e) {
+    console.error("admin purge: invalid JSON body, defaulting to wikinews tag", String(e).slice(0, 200));
+  }
   if (!tags.length) tags = ["wikinews"];
   await purgeTags(ctx, tags);
   return Response.json({ purged: tags }, { headers: sec({}) });
@@ -231,12 +233,16 @@ async function handleAdminStatus(request: Request, env: Env): Promise<Response> 
       const v = await env.KV.get(k.name);
       if (v !== null) registry[k.name.slice(4)] = Number(v);
     }
-  } catch {}
+  } catch (e) {
+    console.error("status: KV list failed", String(e).slice(0, 200));
+  }
   let lastPoll: unknown = null;
   try {
     const raw = await env.KV.get("meta:lastpoll");
     if (raw) lastPoll = JSON.parse(raw);
-  } catch {}
+  } catch (e) {
+    console.error("status: lastpoll read failed", String(e).slice(0, 200));
+  }
   return Response.json({ today: isoForDate(new Date()), registry, lastPoll }, { headers: sec({}) });
 }
 
@@ -281,7 +287,9 @@ async function handleSitemap(
     if ((await env.KV.get("meta:sitemap-date")) === todayIso) {
       body = await env.KV.get("meta:sitemap");
     }
-  } catch {}
+  } catch (e) {
+    console.error("sitemap KV read failed", String(e).slice(0, 200));
+  }
   if (!body) {
     body = buildSitemap(origin, todayIso);
     const generated = body;
@@ -290,7 +298,9 @@ async function handleSitemap(
         try {
           await env.KV.put("meta:sitemap", generated);
           await env.KV.put("meta:sitemap-date", todayIso);
-        } catch {}
+        } catch (e) {
+          console.error("sitemap KV store failed", String(e).slice(0, 200));
+        }
       })(),
     );
   }

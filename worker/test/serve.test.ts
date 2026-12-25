@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import worker, { cacheControlFor } from "../src/index.js";
 import { pollInvalidator, textLength } from "../src/ingest.js";
 import {
-  allDayIsos, dateFromIso, humanDate, isoForDate, slugForIso, titleForDate, titleForIso,
+  allDayIsos, dateFromIso, humanDate, isoForDate, slugForIso, titleForIso,
 } from "../src/dates.js";
 
 type PageSpec = { revid: number; content: string } | null;
