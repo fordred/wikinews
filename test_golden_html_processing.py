@@ -34,10 +34,13 @@ def test_html_processing_with_refactored_main() -> None:
     Tests HTML to Jekyll post conversion using the refactored main function
     from wikipedia_news_downloader.py.
     It processes golden HTML files into a temporary directory and then
-    compares these generated posts against the reference posts in docs/_posts/.
+    compares these generated posts against the frozen expected posts in
+    tests/golden_html_references/expected_posts/ (generated from the same golden
+    HTML inputs; deliberately not docs/_posts/, which are living posts that the
+    daily workflow regenerates from live Wikipedia and so drift from the fixtures).
     """
     golden_html_root_dir = Path("tests/golden_html_references/")
-    reference_posts_root_dir = Path("docs/_posts/")
+    reference_posts_root_dir = Path("tests/golden_html_references/expected_posts/")
 
     golden_html_files = list(golden_html_root_dir.glob("*.html"))
     if not golden_html_files:
@@ -82,7 +85,7 @@ def test_html_processing_with_refactored_main() -> None:
         except Exception as e:
             pytest.fail(f"Call to wikipedia_main failed during test execution: {e}")
 
-        # Compare generated files in temp_output_dir with reference files in docs/_posts/
+        # Compare generated files in temp_output_dir with frozen expected posts
         reference_markdown_files = list(reference_posts_root_dir.glob("*.md"))
 
         if not reference_markdown_files:

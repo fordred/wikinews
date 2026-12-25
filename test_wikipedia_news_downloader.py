@@ -1047,7 +1047,10 @@ class TestSaveNews:
         # Create an initial post
         initial_body = "Initial content."
         initial_lmod = "2025-09-01 10:00"
-        initial_content = f"---\nlayout: post\ntitle: Test\ndate: {common_test_date.strftime('%Y-%m-%d')}\nlast_modified_at: {initial_lmod}\npublished: true\n---\n\n{initial_body}"
+        initial_content = (
+            f"---\nlayout: post\ntitle: Test\ndate: {common_test_date.strftime('%Y-%m-%d')}\n"
+            f"last_modified_at: {initial_lmod}\npublished: true\n---\n\n{initial_body}"
+        )
         post_path.write_text(initial_content)
 
         new_markdown_body = "This is the updated body of the post."
@@ -1067,14 +1070,17 @@ class TestSaveNews:
         assert body.strip() == new_markdown_body.strip()
 
     def test_save_post_with_unchanged_content_and_existing_tag(
-        self, temp_output_dir: str, common_test_date: datetime, mock_logger: MagicMock
+        self, temp_output_dir: str, common_test_date: datetime, mock_logger: MagicMock,
     ) -> None:
         """Test that an unchanged post with a tag preserves the tag."""
         post_path = Path(temp_output_dir) / (common_test_date.strftime("%Y-%m-%d") + "-index.md")
 
         initial_body = "Content that will not change."
         initial_lmod = "2025-09-01 11:00"
-        initial_content = f"---\nlayout: post\ntitle: Test\ndate: {common_test_date.strftime('%Y-%m-%d')}\nlast_modified_at: {initial_lmod}\npublished: true\n---\n\n{initial_body}"
+        initial_content = (
+            f"---\nlayout: post\ntitle: Test\ndate: {common_test_date.strftime('%Y-%m-%d')}\n"
+            f"last_modified_at: {initial_lmod}\npublished: true\n---\n\n{initial_body}"
+        )
         post_path.write_text(initial_content)
 
         save_news(common_test_date, initial_body, temp_output_dir, mock_logger)
@@ -1087,13 +1093,16 @@ class TestSaveNews:
         assert body.strip() == initial_body.strip()
 
     def test_save_post_with_unchanged_content_and_no_tag(
-        self, temp_output_dir: str, common_test_date: datetime, mock_logger: MagicMock
+        self, temp_output_dir: str, common_test_date: datetime, mock_logger: MagicMock,
     ) -> None:
         """Test that an unchanged post without a tag does not get one."""
         post_path = Path(temp_output_dir) / (common_test_date.strftime("%Y-%m-%d") + "-index.md")
 
         initial_body = "Content that will not change."
-        initial_content = f"---\nlayout: post\ntitle: Test\ndate: {common_test_date.strftime('%Y-%m-%d')}\npublished: true\n---\n\n{initial_body}"
+        initial_content = (
+            f"---\nlayout: post\ntitle: Test\ndate: {common_test_date.strftime('%Y-%m-%d')}\n"
+            f"published: true\n---\n\n{initial_body}"
+        )
         post_path.write_text(initial_content)
 
         save_news(common_test_date, initial_body, temp_output_dir, mock_logger)

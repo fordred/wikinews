@@ -28,13 +28,13 @@ def download_and_save_html(url: str, output_dir: pathlib.Path) -> None:
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36"
-            )
+            ),
         }
         response = requests.get(url, timeout=10, headers=headers)
         response.raise_for_status()
 
         # Simplified filename extraction for HTML
-        base_filename = url.split("/")[-1].lower()
+        base_filename = url.rsplit("/", 1)[-1].lower()
         if "portal:current_events" in base_filename:  # january_2025, february_2025 etc.
             base_filename = base_filename.replace("portal:current_events_", "")
 
