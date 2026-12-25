@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import worker, { cacheControlFor } from "../src/index.js";
-import { pollInvalidator } from "../src/ingest.js";
+import { pollInvalidator, textLength } from "../src/ingest.js";
 import {
   allDayIsos, dateFromIso, humanDate, isoForDate, slugForIso, titleForDate, titleForIso,
 } from "../src/dates.js";
@@ -84,6 +84,12 @@ function resetStub() {
 }
 
 const env = () => ({ KV: new FakeKV() }) as never;
+
+test("textLength estimates text content length", () => {
+  assert.equal(textLength("<p>hello</p>"), 5);
+  assert.equal(textLength("a<b>c"), 2);
+  assert.equal(textLength("<p></p>"), 0);
+});
 
 test("serve paths, pollinator, admin purge, service worker", async (t) => {
   installFetchStub();

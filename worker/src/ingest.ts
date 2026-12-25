@@ -54,9 +54,14 @@ export async function fetchContent(
 }
 
 export function textLength(html: string): number {
-  // Length estimate only, never used as output; rendered output is escaped in render.ts.
-  // codeql[js/incomplete-multi-character-sanitization]
-  return html.replace(/<[^>]+>/g, "").replace(/&[a-z]+;/g, " ").trim().length;
+  // Rough text-length estimate for the empty-page guard only; not a
+  // sanitizer (rendered output is escaped in render.ts).
+  let n = 0;
+  for (const part of html.split("<")) {
+    const gt = part.indexOf(">");
+    n += (gt === -1 ? part : part.slice(gt + 1)).length;
+  }
+  return n;
 }
 
 async function latestRevids(titles: string[]): Promise<Map<string, number | null>> {
