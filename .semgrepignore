@@ -1,0 +1,5 @@
+# CI helper script: fixed HTTPS bases only (site + Wikipedia API), timeouts set,
+# and inline nosemgrep reviews already applied. Excluded from Semgrep's
+# application-code scan scope (worker/src) to avoid dynamic-urllib audit noise
+# that GitHub SARIF ingestion surfaces despite in-source suppressions.
+scripts/freshness-watchdog.py
