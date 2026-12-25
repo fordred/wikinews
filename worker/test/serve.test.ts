@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import worker, { cacheControlFor } from "../src/index.js";
 import { pollInvalidator } from "../src/ingest.js";
 import {
-  dateFromIso, humanDate, isoForDate, slugForIso, titleForDate, titleForIso,
+  allDayIsos, dateFromIso, humanDate, isoForDate, slugForIso, titleForDate, titleForIso,
 } from "../src/dates.js";
 
 type PageSpec = { revid: number; content: string } | null;
@@ -24,6 +24,10 @@ class FakeKV {
   }
   async delete(k: string) {
     this.map.delete(k);
+  }
+  async list(opts: { prefix?: string } = {}) {
+    const prefix = opts.prefix ?? "";
+    return { keys: [...this.map.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })) };
   }
 }
 
@@ -51,9 +55,10 @@ let fetchUrls: string[] = [];
 const realFetch = globalThis.fetch;
 
 function installFetchStub() {
-  globalThis.fetch = (async (input: unknown) => {
+  globalThis.fetch = (async (input: unknown, init?: { method?: string }) => {
     const url = String(input);
-    fetchUrls.push(url);
+    fetchUrls.push(`${init?.method ?? "GET"} ${url}`);
+    if (url.includes("wikinews.ford-red.workers.dev")) return new Response("warm-ok");
     const u = new URL(url);
     const p = u.searchParams;
     if (p.get("list") === "recentchanges") {
@@ -93,11 +98,12 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(res.status, 200);
       assert.equal(fetchUrls.length, 1);
-      assert.ok(new URL(fetchUrls[0]).searchParams.get("rvprop")?.includes("content"));
+      assert.ok(new URL(fetchUrls[0].split(" ").slice(1).join(" ")).searchParams.get("rvprop")?.includes("content"));
       const body = await res.text();
       assert.match(body, /<main>/);
       assert.match(body, new RegExp(`<h1 class="dt">${humanDate(yesterdayIso)}</h1>`));
-      assert.match(body, /<footer>Source: <a href="https:\/\/en\.wikipedia\.org\/wiki\/Portal:Current_events\//);
+      assert.match(body, /Updated 00:00 UTC · Source:/);
+      assert.match(body, /Source: <a href="https:\/\/en\.wikipedia\.org\/wiki\/Portal:Current_events\//);
       assert.match(body, /navigator\.serviceWorker\.register\("\/sw\.js"\)/);
       assert.equal(res.headers.get("cache-tag"), `wikinews,day-${yesterdayIso}`);
       assert.match(res.headers.get("content-security-policy") ?? "", /default-src 'none'/);
@@ -115,7 +121,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(res.status, 304);
       assert.equal(fetchUrls.length, 1);
-      const rvprop = new URL(fetchUrls[0]).searchParams.get("rvprop") ?? "";
+      const rvprop = new URL(fetchUrls[0].split(" ").slice(1).join(" ")).searchParams.get("rvprop") ?? "";
       assert.ok(!rvprop.includes("content"), `unexpected content fetch: ${rvprop}`);
     });
 
@@ -178,6 +184,14 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         env(), ctx,
       );
       assert.equal(noToken.status, 404);
+
+      const statusWrong = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+          headers: { authorization: "Bearer wrong" },
+        }),
+        authedEnv, ctx,
+      );
+      assert.equal(statusWrong.status, 403);
     });
 
     await t.test("pollinator dedupes via registry and purges only changes", async () => {
@@ -198,6 +212,21 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(tags1.includes("archive"));
       assert.equal(kv.map.get(`rev:${todayIso}`), "100");
 
+      const warmCalls = fetchUrls.filter((u) => u.includes("wikinews.ford-red.workers.dev"));
+      assert.equal(warmCalls.length, 2);
+
+      const status = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+          headers: { authorization: "Bearer test-token" },
+        }),
+        { KV: kv, ADMIN_TOKEN: "test-token" } as never, ctx,
+      );
+      assert.equal(status.status, 200);
+      const statusBody = (await status.json()) as { registry: Record<string, number>; lastPoll: { changed: number } };
+      assert.equal(statusBody.registry[todayIso], 100);
+      assert.equal(statusBody.registry[yesterdayIso], 200);
+      assert.equal(statusBody.lastPoll.changed, 2);
+
       const purgesAfter1 = purges.length;
       const r2 = await pollInvalidator({ KV: kv } as never, ctx);
       assert.equal(r2.changed, 0);
@@ -217,6 +246,17 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const r4 = await pollInvalidator({ KV: kv } as never, ctx);
       assert.equal(r4.changed, 1);
       assert.equal(kv.map.has(`rev:${todayIso}`), false);
+
+      // With ADMIN_TOKEN set, purge goes via the fetch-context endpoint
+      // (self-fetch), not the direct ctx.cache.purge fallback.
+      pages[todayTitle] = { revid: 301, content: wt("t2") };
+      rcEvents = [{ title: todayTitle, type: "edit", revid: 301, timestamp: "2026-01-01T00:00:00Z" }];
+      purges.length = 0;
+      fetchUrls = [];
+      const r5 = await pollInvalidator({ KV: kv, ADMIN_TOKEN: "test-token" } as never, ctx);
+      assert.equal(r5.changed, 1);
+      assert.equal(purges.length, 0);
+      assert.ok(fetchUrls.some((u) => u.startsWith("POST https://wikinews.ford-red.workers.dev/__admin/purge")));
     });
 
     await t.test("service worker route serves the SW script without upstream calls", async () => {
@@ -228,6 +268,34 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const body = await res.text();
       assert.match(body, /wikinews-v1/);
       assert.match(body, /addEventListener\("fetch"/);
+      assert.equal(fetchUrls.length, 0);
+    });
+
+    await t.test("robots and sitemap routes", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const robots = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/robots.txt"), env(), ctx,
+      );
+      assert.equal(robots.status, 200);
+      assert.match(await robots.text(), /Sitemap: https:\/\/wikinews\.ford-red\.workers\.dev\/sitemap\.xml/);
+
+      const sm = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/sitemap.xml"), env(), ctx,
+      );
+      assert.equal(sm.status, 200);
+      const body = await sm.text();
+      assert.match(body, /<loc>https:\/\/wikinews\.ford-red\.workers\.dev\/020101<\/loc>/);
+      assert.ok(body.includes(`<loc>https://wikinews.ford-red.workers.dev/${slugForIso(todayIso)}</loc>`));
+      assert.equal((body.match(/<url>/g) || []).length, [...allDayIsos(new Date())].length);
+
+      const cond = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/sitemap.xml", {
+          headers: { "If-None-Match": sm.headers.get("etag") ?? "" },
+        }),
+        env(), ctx,
+      );
+      assert.equal(cond.status, 304);
       assert.equal(fetchUrls.length, 0);
     });
   } finally {
