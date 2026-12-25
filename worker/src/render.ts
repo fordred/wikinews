@@ -41,13 +41,24 @@ function inline(text: string): string {
   return out;
 }
 
+function stripComments(wt: string): string {
+  // Loop to a fixpoint: a single pass can recombine surrounding fragments
+  // into a brand-new comment (e.g. "<!-<!--x-->-evil-->").
+  let prev;
+  do {
+    prev = wt;
+    wt = wt.replace(COMMENT_RE, "");
+  } while (wt !== prev);
+  return wt;
+}
+
 export function stripTemplates(wt: string): string {
   let prev;
   do {
     prev = wt;
     wt = wt.replace(TEMPLATE_RE, "");
   } while (wt !== prev);
-  return wt.replace(COMMENT_RE, "").replace(REF_RE, "");
+  return stripComments(wt.replace(REF_RE, ""));
 }
 
 /** Render one day-page wikitext body to an HTML fragment. */
@@ -56,7 +67,7 @@ export function renderWikitext(wt: string): string {
   // Modern format: {{Current events|...|top=no}} <body>
   // Older pages (2004) put an HTML comment before the template, so strip
   // comments before looking for the wrapper.
-  const uncommented = wt.replace(COMMENT_RE, "");
+  const uncommented = stripComments(wt);
   const legacy = uncommented.match(/^\s*\{\{Current events\b[\s\S]*?\|\s*content\s*=/);
   let body = uncommented;
     if (legacy) {

@@ -15,7 +15,7 @@ import {
   parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
 } from "./archive.js";
 import {
-  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, titleForIso,
+  MONTHS, START_ISO, allDayIsos, dateFromIso, humanDate, isoForDate, parseRoute, slugForIso, titleForIso,
 } from "./dates.js";
 import type { Env } from "./env.js";
 
@@ -38,15 +38,16 @@ const CSS =
 
 const SW_REGISTER = `<script>navigator.serviceWorker&&navigator.serviceWorker.register("/sw.js")</script>`;
 
-function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: string): string {
+function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: string, updatedTs?: string): string {
   const dayUrl = `https://en.wikipedia.org/wiki/${titleForIso(iso).replace(/ /g, "_")}`;
+  const updated = updatedTs && updatedTs.length >= 16 ? `Updated ${updatedTs.slice(11, 16)} UTC · ` : "";
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="wikinews-revid" content="${revid}">` +
     `<title>Wikipedia news — ${iso}</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body>${navHtml(iso, currentIso)}<main>${bodyHtml}</main>` +
-    `<footer>Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
+    `<footer>${updated}Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
     `<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></footer>` +
     `${SW_REGISTER}</body></html>`
   );
@@ -166,16 +167,12 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   if (request.method !== "POST") {
     return Response.json({ error: "method not allowed" }, { status: 405, headers: sec({}) });
   }
-  const stored = env.ADMIN_TOKEN ?? null;
-  if (!stored) {
-    return Response.json({ error: "not found" }, { status: 404, headers: sec({}) });
-  }
-  const supplied =
-    (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "") ||
-    request.headers.get("x-admin-token") ||
-    "";
-  if (supplied !== stored) {
-    return Response.json({ error: "forbidden" }, { status: 403, headers: sec({}) });
+  const auth = adminAuth(request, env);
+  if (!auth.ok) {
+    return Response.json(
+      { error: auth.status === 404 ? "not found" : "forbidden" },
+      { status: auth.status, headers: sec({}) },
+    );
   }
   let tags = ["wikinews"];
   try {
@@ -192,6 +189,85 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   if (!tags.length) tags = ["wikinews"];
   await purgeTags(ctx, tags);
   return Response.json({ purged: tags }, { headers: sec({}) });
+}
+
+type AdminAuth = { ok: true } | { ok: false; status: 404 | 403 };
+
+function adminAuth(request: Request, env: Env): AdminAuth {
+  const stored = env.ADMIN_TOKEN ?? null;
+  if (!stored) return { ok: false, status: 404 };
+  const supplied =
+    (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "") ||
+    request.headers.get("x-admin-token") ||
+    "";
+  return supplied === stored ? { ok: true } : { ok: false, status: 403 };
+}
+
+async function handleAdminStatus(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return Response.json({ error: "method not allowed" }, { status: 405, headers: sec({}) });
+  }
+  const auth = adminAuth(request, env);
+  if (!auth.ok) {
+    return Response.json(
+      { error: auth.status === 404 ? "not found" : "forbidden" },
+      { status: auth.status, headers: sec({}) },
+    );
+  }
+  const registry: Record<string, number> = {};
+  try {
+    const listed = await env.KV.list({ prefix: "rev:" });
+    for (const k of listed.keys) {
+      const v = await env.KV.get(k.name);
+      if (v !== null) registry[k.name.slice(4)] = Number(v);
+    }
+  } catch {}
+  let lastPoll: unknown = null;
+  try {
+    const raw = await env.KV.get("meta:lastpoll");
+    if (raw) lastPoll = JSON.parse(raw);
+  } catch {}
+  return Response.json({ today: isoForDate(new Date()), registry, lastPoll }, { headers: sec({}) });
+}
+
+function handleRobots(request: Request, origin: string): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+  }
+  const body = `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`;
+  return new Response(request.method === "HEAD" ? null : body, {
+    headers: sec({
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "public, max-age=86400, s-maxage=86400",
+      "cache-tag": "wikinews,robots",
+    }),
+  });
+}
+
+function handleSitemap(request: Request, origin: string): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+  }
+  const todayIso = isoForDate(new Date());
+  const etag = `"sitemap-${todayIso}"`;
+  const headers = sec({
+    "content-type": "application/xml; charset=utf-8",
+    etag,
+    "cache-control": "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800",
+    "cache-tag": "wikinews,sitemap,archive",
+  });
+  if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  if (request.method === "HEAD") {
+    return new Response(null, { headers });
+  }
+  const urls: string[] = [];
+  for (const iso of allDayIsos(new Date())) {
+    urls.push(`<url><loc>${origin}/${slugForIso(iso)}</loc></url>`);
+  }
+  const body = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`;
+  return new Response(body, { headers });
 }
 
 export default {
@@ -212,6 +288,16 @@ export default {
           "cache-tag": "wikinews,sw",
         }),
       });
+    }
+
+    if (url.pathname === "/__admin/status") {
+      return handleAdminStatus(request, env);
+    }
+    if (url.pathname === "/robots.txt") {
+      return handleRobots(request, url.origin);
+    }
+    if (url.pathname === "/sitemap.xml") {
+      return handleSitemap(request, url.origin);
     }
 
     const todayIso = isoForDate(new Date());
@@ -283,7 +369,7 @@ export default {
         if (textLength(bodyHtml) < 40) continue; // day page created, no news yet
 
         const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
-        const full = wrapPage(iso, content.revid, bodyHtml, currentForNav);
+        const full = wrapPage(iso, content.revid, bodyHtml, currentForNav, content.timestamp);
         return new Response(full, {
           headers: sec({
             "content-type": "text/html; charset=utf-8",

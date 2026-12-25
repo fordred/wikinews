@@ -48,6 +48,10 @@ flowchart LR
   first → `304` when unchanged. HEAD skips content fetch.
 - Archive routes `/archive`, `/archive/YYYY`, `/archive/YYYY-MM`
   (pure date math, long-cached, tagged `archive…`).
+- `/robots.txt` and `/sitemap.xml` (all day URLs 2002→today, generated
+  from date math, ETag `sitemap-<today>`, tagged `sitemap,archive`).
+- `GET /__admin/status` (same token) returns the revid registry and
+  last changing poll summary (`meta:lastpoll` in KV).
 - `POST /__admin/purge` — Bearer token from Worker secret
   `ADMIN_TOKEN` (`secret_text` binding; endpoint disabled when unset).
   Body: `{tags:[…]}`, `{days:[…]}`,
@@ -62,7 +66,8 @@ flowchart LR
   same-origin`; content in `<main>`, page date as `<h1>`.
 - Response: `Cache-Tag: wikinews,day-<iso>` (+ `current` on `/`),
   `ETag: "<revid>"`,
-  attribution footer (CC BY-SA). Nav at top: ← Yesterday, centered date,
+  attribution footer with `Updated HH:MM UTC` from the revision
+timestamp (CC BY-SA). Nav at top: ← Yesterday, centered date,
   Tomorrow → (disabled when the adjacent page cannot exist yet).
 - TTLs: today `max-age=30, s-maxage=60, SWR 120, stale-if-error 86400`;
   yesterday `300/300, SWR 3600`; historical browser `max-age=300` with
@@ -76,7 +81,13 @@ flowchart LR
 Cron (`* * * * *`, the only schedule): RecentChanges 10-min overlap
 window (namespace 100, day-page titles) + forced today/yesterday revid
 check. On revid change vs KV registry: write `rev:<iso>`, then
-`ctx.cache.purge({tags:["day-<iso>", …]})` (+ `current` for hot dates).
+purge via self-fetch to `/__admin/purge` (+ `current`/`archive`/
+`sitemap` tags as applicable) — direct scheduled-handler
+`ctx.cache.purge` was observed live **not** evicting other PoPs,
+while the fetch-context endpoint purge does — then warm-fetch the
+purged hot day pages so first visitors hit cache (spike-verified
+2026-12-25: tampered registry → poller purge+warm → next Sydney hit
+REVALIDATED with the new body).
 No KV page storage, no sweep/seeding — archive is pull-on-demand back
 to 2002-01-01 (sporadic before 2003; missing dates 404 gracefully).
 
@@ -119,6 +130,11 @@ CF isolate; busy poll invocation ~0.2–0.5ms of the 10ms CPU cap.
       correct token purge → MISS→HIT), archive routes, 27 tests green
       (serve/poll/admin/archive paths), CSP/main/h1 hardening,
       service worker served at `/sw.js`
+- [x] Improvements 1–7 deployed (2026-12-26): worker CI (push/PR
+      test+typecheck), hourly freshness watchdog workflow (self-heals
+      drift via admin purge), updated-timestamp footer, robots/sitemap,
+      admin status endpoint, warm-on-purge; wrangler login done and
+      `deploy --dry-run` validates the config
 - [x] Verified live: nav states, footer, 304 conditional, 2003 page,
       future-date 404, compressed sizes (today 1,055B partial day;
       full day ~3.6KB ≈ 3 segments)
