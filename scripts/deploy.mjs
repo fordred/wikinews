@@ -135,12 +135,14 @@ if (!resp.ok || !data.success) {
 // Re-apply the config-declared settings after every upload.
 {
   await api("PATCH", `/accounts/${accountId}/workers/scripts/wikinews/script-settings`, {
+    placement: { mode: "smart" },
     observability: {
       enabled: true,
+      issues: { enabled: true },
       traces: { enabled: true, head_sampling_rate: 1 },
     },
   });
-  console.log("observability settings applied (logs + traces @100%)");
+  console.log("observability + issues settings and smart placement applied");
 }
 const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
 const versionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? data.result?.id;

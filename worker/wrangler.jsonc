@@ -16,6 +16,9 @@
   },
   "observability": {
     "enabled": true,
+    "issues": {
+      "enabled": true
+    },
     "traces": {
       "enabled": true,
       "head_sampling_rate": 1
