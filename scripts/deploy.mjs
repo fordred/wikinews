@@ -129,4 +129,6 @@ const data = await resp.json();
 if (!resp.ok || !data.success) {
   throw new Error(`upload failed: ${JSON.stringify(data.errors ?? data).slice(0, 500)}`);
 }
-console.log(`deployed version ${data.result?.id} for git ${gitSha.slice(0, 9)} (${gitSubject})`);
+const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
+const versionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? data.result?.id;
+console.log(`deployed version ${versionId} for git ${gitSha.slice(0, 9)} (${gitSubject})`);
