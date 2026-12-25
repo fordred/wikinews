@@ -315,6 +315,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const res = await worker.fetch(new Request("https://wikinews.ford-red.workers.dev/sw.js"), env(), ctx);
       assert.equal(res.status, 200);
       assert.match(res.headers.get("content-type") ?? "", /javascript/);
+      assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; connect-src 'self'");
       const body = await res.text();
       assert.match(body, /wikinews-v2/);
       assert.match(body, /addEventListener\("fetch"/);

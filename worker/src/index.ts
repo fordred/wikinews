@@ -365,13 +365,16 @@ export default {
       if (request.method !== "GET" && request.method !== "HEAD") {
         return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
       }
-      return new Response(request.method === "HEAD" ? null : SW_JS, {
-        headers: sec({
-          "content-type": "text/javascript; charset=utf-8",
-          "cache-control": "public, max-age=0, must-revalidate",
-          "cache-tag": "wikinews,sw",
-        }),
+      // Worker CSP, not the document one: default-src 'none' would block the
+      // SW context's own fetch() (connect-src fallback), failing install at
+      // caches.addAll(["/"]). The fetch handler only proxies same-origin GETs.
+      const swHeaders = sec({
+        "content-type": "text/javascript; charset=utf-8",
+        "cache-control": "public, max-age=0, must-revalidate",
+        "cache-tag": "wikinews,sw",
       });
+      swHeaders["content-security-policy"] = "default-src 'none'; connect-src 'self'";
+      return new Response(request.method === "HEAD" ? null : SW_JS, { headers: swHeaders });
     }
 
     if (url.pathname === "/__admin/status") {
