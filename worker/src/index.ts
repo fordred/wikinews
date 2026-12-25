@@ -166,10 +166,7 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   if (request.method !== "POST") {
     return Response.json({ error: "method not allowed" }, { status: 405, headers: sec({}) });
   }
-  let stored: string | null = null;
-  try {
-    stored = await env.KV.get("admin:token");
-  } catch {}
+  const stored = env.ADMIN_TOKEN ?? null;
   if (!stored) {
     return Response.json({ error: "not found" }, { status: 404, headers: sec({}) });
   }

@@ -147,17 +147,16 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(cacheControlFor(older, todayIso), /max-age=300, s-maxage=3600/);
     });
 
-    await t.test("admin purge requires the KV token", async () => {
+    await t.test("admin purge requires the env token", async () => {
       resetStub();
-      const kv = new FakeKV();
-      await kv.put("admin:token", "test-token");
+      const authedEnv = { KV: new FakeKV(), ADMIN_TOKEN: "test-token" } as never;
       const { ctx, purges } = fakeCtx();
       const wrong = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
           method: "POST", headers: { authorization: "Bearer wrong", "content-type": "application/json" },
           body: JSON.stringify({ days: [yesterdayIso] }),
         }),
-        { KV: kv } as never, ctx,
+        authedEnv, ctx,
       );
       assert.equal(wrong.status, 403);
       assert.equal(purges.length, 0);
@@ -167,7 +166,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
           method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
           body: JSON.stringify({ days: [yesterdayIso] }),
         }),
-        { KV: kv } as never, ctx,
+        authedEnv, ctx,
       );
       assert.equal(ok.status, 200);
       assert.deepEqual(purges, [[`day-${yesterdayIso}`]]);

@@ -48,8 +48,9 @@ flowchart LR
   first → `304` when unchanged. HEAD skips content fetch.
 - Archive routes `/archive`, `/archive/YYYY`, `/archive/YYYY-MM`
   (pure date math, long-cached, tagged `archive…`).
-- `POST /__admin/purge` — Bearer token stored in KV `admin:token`
-  (endpoint disabled when absent). Body: `{tags:[…]}`, `{days:[…]}`,
+- `POST /__admin/purge` — Bearer token from Worker secret
+  `ADMIN_TOKEN` (`secret_text` binding; endpoint disabled when unset).
+  Body: `{tags:[…]}`, `{days:[…]}`,
   or `{}` (= all `wikinews`-tagged entries). Use after template/CSS
   deploys, since cross-version caching otherwise serves old shells
   until TTL.
@@ -131,7 +132,7 @@ Canonical: `cd worker && npx wrangler deploy` (config carries cache
 block, cron, KV binding). API/MCP upload also works: script metadata
 must include `compatibility_date: 2026-12-25`, `cache_options: {enabled: true}`
 (API field is `cache_options`, not wrangler's `cache`),
-the KV binding, then set schedules via
+the KV binding and a `secret_text` `ADMIN_TOKEN` binding, then set schedules via
 `PUT …/workers/scripts/wikinews/schedules` with a bare array body
 `[{cron: "* * * * *"}]`, and enable the route via
 `POST …/scripts/wikinews/subdomain {enabled: true}` (omitting this
