@@ -97,6 +97,15 @@ test("stripTemplates caps iterations on deep template nesting", () => {
   assert.ok(out.includes("{{")); // capped: residual nesting remains rather than looping unboundedly
 });
 
+test("stripRefs removes ref tags and content linearly", () => {
+  assert.equal(stripTemplates('a<ref name="x">inner</ref>b<ref>c<ref open>d'), "abcd");
+});
+
+test("equals headings render via manual parser", () => {
+  const html = renderWikitext("== December 25, 2026 ==\n* item one is here now\n");
+  assert.match(html, /<h4>December 25, 2026<\/h4>/);
+});
+
 test("2010 format renders", () => {
   const html = renderWikitext(contentOf("2010 June 15"));
   assert.ok(html.length > 3000);

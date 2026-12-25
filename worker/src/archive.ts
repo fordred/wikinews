@@ -2,7 +2,15 @@
 // Pure date math — no upstream calls. Day links may 404 for sporadic
 // pre-2003 dates that were never created; that is acceptable.
 
-import { MONTHS, START_ISO, humanDate, slugForIso } from "./dates.js";
+import { MONTHS, START_ISO, allDayIsos, humanDate, slugForIso } from "./dates.js";
+
+export function buildSitemap(origin: string, todayIso: string): string {
+  const urls: string[] = [];
+  for (const iso of allDayIsos(new Date(`${todayIso}T00:00:00Z`))) {
+    urls.push(`<url><loc>${origin}/${slugForIso(iso)}</loc></url>`);
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`;
+}
 
 export type ArchiveRoute =
   | { kind: "index" }

@@ -12,10 +12,10 @@ import { renderWikitext } from "./render.js";
 import { fetchContent, pollInvalidator, purgeTags, revidOnly, textLength } from "./ingest.js";
 import { NAV_CSS, navHtml } from "./nav.js";
 import {
-  parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
+  buildSitemap, parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
 } from "./archive.js";
 import {
-  MONTHS, START_ISO, allDayIsos, dateFromIso, humanDate, isoForDate, parseRoute, slugForIso, titleForIso,
+  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, titleForIso,
 } from "./dates.js";
 import type { Env } from "./env.js";
 
@@ -253,7 +253,9 @@ function handleRobots(request: Request, origin: string): Response {
   });
 }
 
-function handleSitemap(request: Request, origin: string): Response {
+async function handleSitemap(
+  request: Request, origin: string, env: Env, ctx: ExecutionContext,
+): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
   }
@@ -271,11 +273,26 @@ function handleSitemap(request: Request, origin: string): Response {
   if (request.method === "HEAD") {
     return new Response(null, { headers });
   }
-  const urls: string[] = [];
-  for (const iso of allDayIsos(new Date())) {
-    urls.push(`<url><loc>${origin}/${slugForIso(iso)}</loc></url>`);
+  // Serve the poller-maintained KV copy when current; generate (and store
+  // for other PoPs) only on the first miss of the day.
+  let body: string | null = null;
+  try {
+    if ((await env.KV.get("meta:sitemap-date")) === todayIso) {
+      body = await env.KV.get("meta:sitemap");
+    }
+  } catch {}
+  if (!body) {
+    body = buildSitemap(origin, todayIso);
+    const generated = body;
+    ctx.waitUntil(
+      (async () => {
+        try {
+          await env.KV.put("meta:sitemap", generated);
+          await env.KV.put("meta:sitemap-date", todayIso);
+        } catch {}
+      })(),
+    );
   }
-  const body = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`;
   return new Response(body, { headers });
 }
 
@@ -287,8 +304,9 @@ export default {
       return handleAdminPurge(request, env, ctx);
     }
     if (
-      (url.pathname === "/sitemap.xml" || url.pathname === "/robots.txt" || url.pathname === "/sw.js") &&
-      url.search
+      (request.method === "GET" || request.method === "HEAD") &&
+      url.search &&
+      !url.pathname.startsWith("/__admin")
     ) {
       return new Response(null, { status: 302, headers: sec({ location: url.pathname }) });
     }
@@ -312,7 +330,7 @@ export default {
       return handleRobots(request, url.origin);
     }
     if (url.pathname === "/sitemap.xml") {
-      return handleSitemap(request, url.origin);
+      return handleSitemap(request, url.origin, env, ctx);
     }
 
     const todayIso = isoForDate(new Date());

@@ -115,6 +115,17 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(res.headers.get("content-security-policy") ?? "", /default-src 'none'/);
     });
 
+    await t.test("query strings canonical-redirect without upstream calls", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const res = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}?x=1`), env(), ctx,
+      );
+      assert.equal(res.status, 302);
+      assert.equal(res.headers.get("location"), `/${slugForIso(yesterdayIso)}`);
+      assert.equal(fetchUrls.length, 0);
+    });
+
     await t.test("conditional request uses revid-only check and returns 304", async () => {
       resetStub();
       pages = { [yesterdayTitle]: { revid: 200, content: wt("alpha") } };
@@ -242,6 +253,8 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(statusBody.registry[todayIso], 100);
       assert.equal(statusBody.registry[yesterdayIso], 200);
       assert.equal(statusBody.lastPoll.changed, 2);
+      assert.equal(kv.map.get("meta:sitemap-date"), todayIso);
+      assert.ok((kv.map.get("meta:sitemap") ?? "").includes(`/${slugForIso(todayIso)}`));
 
       const purgesAfter1 = purges.length;
       const r2 = await pollInvalidator({ KV: kv } as never, ctx);
@@ -314,6 +327,14 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(cond.status, 304);
       assert.equal(fetchUrls.length, 0);
+
+      const kv2 = new FakeKV();
+      await kv2.put("meta:sitemap", "CUSTOMXML");
+      await kv2.put("meta:sitemap-date", todayIso);
+      const sm2 = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/sitemap.xml"), { KV: kv2 } as never, ctx,
+      );
+      assert.equal(await sm2.text(), "CUSTOMXML");
     });
   } finally {
     globalThis.fetch = realFetch;

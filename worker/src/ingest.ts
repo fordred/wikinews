@@ -8,6 +8,7 @@
 
 import { filterDayChanges, type RcEvent } from "./render.js";
 import { isoForDate, isoFromTitle, slugForIso, titleForDate } from "./dates.js";
+import { buildSitemap } from "./archive.js";
 import type { Env } from "./env.js";
 
 const API = "https://en.wikipedia.org/w/api.php";
@@ -106,6 +107,7 @@ async function getRegistryRev(env: Env, iso: string): Promise<number | null> {
 /** Every-minute poll: detect Wikipedia edits, invalidate affected cache tags. */
 export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<Record<string, unknown>> {
   const now = new Date();
+  const todayIso = isoForDate(now);
   const yesterdayIso = isoForDate(new Date(now.getTime() - 86_400_000));
   const latest = new Map<string, number | null>();
   const force = [titleForDate(now), titleForDate(new Date(now.getTime() - 86_400_000))];
@@ -129,6 +131,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
 
   const tags: string[] = [];
   const warmIsos: string[] = [];
+  let sitemapDirty = false;
   let changed = 0;
   for (const [title, revid] of latest) {
     const iso = isoFromTitle(title);
@@ -149,7 +152,10 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         tags.push("current");
         warmIsos.push(iso);
       }
-      if (iso === isoForDate(now)) tags.push("archive", "sitemap");
+      if (iso === todayIso) {
+        tags.push("archive", "sitemap");
+        sitemapDirty = true;
+      }
       changed++;
     }
   }
@@ -187,6 +193,14 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   // Warm the purged hot pages so the first visitor after an edit hits cache
   // instead of paying the upstream pull. Self-fetch invokes our own fetch
   // handler, whose response the platform stores.
+  if (sitemapDirty) {
+    try {
+      await env.KV.put("meta:sitemap", buildSitemap(SITE_ORIGIN, todayIso));
+      await env.KV.put("meta:sitemap-date", todayIso);
+    } catch (e) {
+      console.error("sitemap store failed", String(e).slice(0, 200));
+    }
+  }
   for (const iso of warmIsos.slice(0, 2)) {
     try {
       const r = await fetch(`${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });

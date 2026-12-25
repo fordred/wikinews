@@ -3,10 +3,53 @@
 
 const COMMENT_RE = /<!--[\s\S]*?-->/g;
 const TEMPLATE_RE = /\{\{[^{}]*\}\}/g;
-const REF_RE = /<ref\b[^>]*>(?:[\s\S]*?<\/ref>)?/g;
+function stripRefs(wt: string): string {
+  // Linear scan (no regex backtracking): drop <ref...> tags and their
+  // content up to the matching close; a lone opening tag is dropped alone.
+  let out = "";
+  let i = 0;
+  while (true) {
+    const start = wt.indexOf("<ref", i);
+    if (start === -1) {
+      out += wt.slice(i);
+      break;
+    }
+    const after = wt[start + 4];
+    if (after === undefined || !/[\s>/]/.test(after)) {
+      out += wt.slice(i, start + 4);
+      i = start + 4;
+      continue;
+    }
+    const openEnd = wt.indexOf(">", start + 4);
+    if (openEnd === -1) {
+      out += wt.slice(i);
+      break;
+    }
+    out += wt.slice(i, start);
+    if (wt[openEnd - 1] === "/") {
+      i = openEnd + 1;
+      continue;
+    }
+    const close = wt.indexOf("</ref>", openEnd + 1);
+    i = close === -1 ? openEnd + 1 : close + 6;
+  }
+  return out;
+}
 const LINK_RE = /\[\[([^\]|]{1,300})(?:\|([^\]]{0,1000}))?\]\]|\[(https?:\/\/[^\s\]]{1,2000})(?:[ \t]+([^\]]{0,1000}))?\]/g;
 const HEADING_BOLD_RE = /^'''(.+)'''$/;
-const HEADING_EQ_RE = /^={2,6}\s*(.+?)\s*={2,6}$/;
+function eqHeading(line: string): string | null {
+  if (!line.startsWith("==")) return null;
+  let lead = 0;
+  while (lead < line.length && line[lead] === "=") lead++;
+  if (lead < 2 || lead > 6) return null;
+  let end = line.length;
+  while (end > lead && line[end - 1] === " ") end--;
+  let trail = 0;
+  while (end > lead && line[end - 1 - trail] === "=") trail++;
+  if (trail < 2 || trail > 6) return null;
+  const text = line.slice(lead, end - trail).trim();
+  return text ? text : null;
+}
 const LIST_RE = /^(\*+)\s?(.*)$/;
 
 function esc(s: string): string {
@@ -42,13 +85,31 @@ function inline(text: string): string {
 }
 
 function stripComments(wt: string): string {
-  // Loop to a fixpoint: a single pass can recombine surrounding fragments
-  // into a brand-new comment (e.g. "<!-<!--x-->-evil-->"). Capped passes
-  // bound CPU on adversarial nesting (real pages need 1-2).
-  for (let i = 0; i < 20; i++) {
-    const next = wt.replace(COMMENT_RE, "");
-    if (next === wt) break;
-    wt = next;
+  // Linear passes (no regex backtracking), repeated because removal can
+  // recombine surrounding fragments into a brand-new comment
+  // (e.g. "<!-<!--x-->-evil-->"). Capped passes bound CPU on
+  // adversarial nesting (real pages need 1-2).
+  for (let pass = 0; pass < 20; pass++) {
+    let out = "";
+    let i = 0;
+    let removed = false;
+    while (true) {
+      const start = wt.indexOf("<!--", i);
+      if (start === -1) {
+        out += wt.slice(i);
+        break;
+      }
+      const end = wt.indexOf("-->", start + 4);
+      if (end === -1) {
+        out += wt.slice(i);
+        break;
+      }
+      out += wt.slice(i, start);
+      i = end + 3;
+      removed = true;
+    }
+    wt = out;
+    if (!removed) break;
   }
   return wt;
 }
@@ -60,7 +121,7 @@ export function stripTemplates(wt: string): string {
     if (next === wt) break;
     wt = next;
   }
-  return stripComments(wt.replace(REF_RE, ""));
+  return stripComments(stripRefs(wt));
 }
 
 /** Render one day-page wikitext body to an HTML fragment. */
@@ -114,11 +175,11 @@ export function renderWikitext(wt: string): string {
       out.push(`<h4>${inline(bold[1])}</h4>`);
       continue;
     }
-    const eq = line.match(HEADING_EQ_RE);
-    if (eq) {
+    const eqText = eqHeading(line);
+    if (eqText !== null) {
       setDepth(0);
       closeLi();
-      out.push(`<h4>${inline(eq[1])}</h4>`);
+      out.push(`<h4>${inline(eqText)}</h4>`);
       continue;
     }
     const semi = line.match(/^;([^:]+)$/);
