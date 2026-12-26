@@ -42,7 +42,9 @@ flowchart LR
 - Routes: `/` (today, falling back to yesterday while today's page is
   empty), `/YYMMDD`, `/YYYY-MM-DD` (optional `.html`). Range-validated
   (2002-01-01…tomorrow) before any upstream call; missing upstream
-  pages 404 with 60s negative cache.
+  pages 404 with 60s negative cache, rendered as the normal day-page
+  shell (nav/date header, footer) with a "No news for this date."
+  message — bare `Not found` is kept only for out-of-range/no-date routes.
 - On miss: single content fetch (returns revid too). Conditional
   requests (`If-None-Match`) and HEAD use a cheap ids-only revid check
   first → `304` when unchanged. HEAD skips content fetch.

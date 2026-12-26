@@ -179,6 +179,55 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /<span aria-disabled="true">Tomorrow →<\/span>/);
     });
 
+    await t.test("missing dated today renders normal shell page with no-news message (404)", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const res = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(todayIso)}`), env(), ctx,
+      );
+      assert.equal(res.status, 404);
+      assert.equal(res.headers.get("cache-tag"), `wikinews,day-${todayIso}`);
+      const body = await res.text();
+      assert.match(body, new RegExp(`<h1 class="dt">${humanDate(todayIso)}</h1>`));
+      assert.match(body, new RegExp(`<a href="/${slugForIso(yesterdayIso)}">← Yesterday</a>`));
+      assert.match(body, /<span aria-disabled="true">Tomorrow →<\/span>/);
+      assert.match(body, /<p>No news for this date\.<\/p>/);
+      assert.doesNotMatch(body, /<h1>Not found<\/h1>/);
+      assert.match(body, /<meta name="wikinews-revid" content="0">/);
+      assert.match(body, /navigator\.serviceWorker&&navigator\.serviceWorker\.register\(/);
+
+      // HEAD gets headers only.
+      const head = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(todayIso)}`, { method: "HEAD" }), env(), ctx,
+      );
+      assert.equal(head.status, 404);
+      assert.equal(await head.text(), "");
+
+      // A past missing date keeps both nav links enabled.
+      const olderIso = isoForDate(new Date(dateFromIso(todayIso).getTime() - 2 * 86_400_000));
+      const older = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(olderIso)}`), env(), ctx,
+      );
+      assert.equal(older.status, 404);
+      const olderBody = await older.text();
+      assert.match(olderBody, new RegExp(`<h1 class="dt">${humanDate(olderIso)}</h1>`));
+      assert.match(olderBody, new RegExp(`<a href="/${slugForIso(yesterdayIso)}">Tomorrow →</a>`));
+    });
+
+    await t.test("homepage with today and yesterday missing shows today's no-news shell (404)", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const res = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/"), env(), ctx,
+      );
+      assert.equal(res.status, 404);
+      const body = await res.text();
+      assert.match(body, new RegExp(`<h1 class="dt">${humanDate(todayIso)}</h1>`));
+      assert.match(body, /<p>No news for this date\.<\/p>/);
+      assert.doesNotMatch(body, /<h1>Not found<\/h1>/);
+      assert.equal(res.headers.get("cache-tag"), `wikinews,day-${todayIso}`);
+    });
+
     await t.test("oversized wikitext is treated as missing (404)", async () => {
       resetStub();
       pages = { [yesterdayTitle]: { revid: 200, content: "x".repeat(100_001) } };

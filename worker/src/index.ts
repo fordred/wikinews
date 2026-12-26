@@ -505,8 +505,14 @@ export default {
         headers: sec({ "cache-control": "public, max-age=30", "cache-tag": "wikinews,current" }),
       });
     }
+    // In-range day with no Wikipedia page (or an empty shell) yet: render
+    // the normal day-page shell (nav header, date, footer) with a no-news
+    // message instead of the bare Not found page. Status stays 404 with
+    // the short negative cache, so the day appears as soon as Wikipedia
+    // publishes it and crawlers/SW keep treating it as missing.
     const missIso = "iso" in route ? route.iso : todayIso;
-    return new Response(NOT_FOUND, {
+    const placeholder = wrapPage(missIso, 0, "<p>No news for this date.</p>", todayIso, undefined, url.origin);
+    return new Response(request.method === "HEAD" ? null : placeholder, {
       status: 404,
       headers: sec({
         "content-type": "text/html; charset=utf-8",
