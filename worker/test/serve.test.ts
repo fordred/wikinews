@@ -338,6 +338,42 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(!fetchUrls.some((u) => u.includes("__admin/purge")));
     });
 
+    await t.test("scheduled logs the poll result only when something changed", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 100, content: wt("t") },
+        [yesterdayTitle]: { revid: 200, content: wt("y") },
+      };
+      const kv = new FakeKV();
+      const logged: string[] = [];
+      const origLog = console.log;
+      console.log = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+      let firstRun: string[];
+      let secondRun: string[];
+      try {
+        const runScheduled = async () => {
+          let pending: Promise<unknown> | undefined;
+          const capCtx = {
+            waitUntil(p: Promise<unknown>) { pending = p; },
+            cache: { purge: async () => {} },
+          } as never;
+          await worker.scheduled({ cron: "* * * * *" } as never, { KV: kv } as never, capCtx);
+          await pending;
+        };
+        await runScheduled();
+        firstRun = [...logged];
+        logged.length = 0;
+        await runScheduled();
+        secondRun = [...logged];
+      } finally {
+        console.log = origLog;
+      }
+      assert.equal(firstRun.length, 1);
+      assert.equal(JSON.parse(firstRun[0]).kind, "poll");
+      assert.equal(JSON.parse(firstRun[0]).changed, 2);
+      assert.deepEqual(secondRun, []);
+    });
+
     await t.test("service worker route serves the SW script without upstream calls", async () => {
       resetStub();
       const { ctx } = fakeCtx();

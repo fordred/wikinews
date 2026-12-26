@@ -519,7 +519,7 @@ export default {
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       pollInvalidator(env, ctx)
-        .then((r) => console.log(JSON.stringify(r)))
+        .then((r) => { if (r.changed > 0) console.log(JSON.stringify(r)); })
         .catch((e) => console.error("scheduled job failed", event.cron, String(e).slice(0, 500))),
     );
   },

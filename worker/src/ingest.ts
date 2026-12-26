@@ -112,8 +112,17 @@ async function getRegistryRev(env: Env, iso: string): Promise<number | null> {
   }
 }
 
+export interface PollResult {
+  kind: "poll";
+  rcEvents: number;
+  checked: number;
+  changed: number;
+  purgedTags: number;
+  warmed: number;
+}
+
 /** Every-minute poll: detect Wikipedia edits, invalidate affected cache tags. */
-export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<Record<string, unknown>> {
+export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<PollResult> {
   const now = new Date();
   const todayIso = isoForDate(now);
   const yesterdayIso = isoForDate(new Date(now.getTime() - 86_400_000));
