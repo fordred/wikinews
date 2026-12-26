@@ -21,10 +21,13 @@ import { SITE_ORIGIN } from "./env.js";
 
 const SECURITY_HEADERS: Record<string, string> = {
   // script-src hash = sha256 of the SW_REGISTER inline script body below;
-  // worker-src 'self' lets that script register /sw.js (script-src is the
-  // fallback for workers, so 'unsafe-inline' alone blocked registration).
+  // style-src hashes = sha256 of the two inline <style> bodies (main
+  // CSS+NAV_CSS, NOT_FOUND subset); recompute on any CSS edit (tests assert
+  // both) or browsers drop all styling. worker-src 'self' lets that script
+  // register /sw.js (script-src is the fallback for workers, so
+  // 'unsafe-inline' alone blocked registration).
   "content-security-policy":
-    "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
+    "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; style-src 'sha256-kEMeovc0BSMqK6OFJAerVphIMadFaEbxSix7CUaPUTo=' 'sha256-bdKu6YYHYNOaRYxWcwqXxAb5NluByZxSmWKUMCex3bA='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
   "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
@@ -46,6 +49,9 @@ const CSS =
   "a:focus-visible{outline:2px solid currentColor;outline-offset:2px}" +
   "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}a{color:#8ab4ff}}";
 
+const FAVICON =
+  `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111'/%3E%3Ctext x='16' y='23' font-family='system-ui,sans-serif' font-size='19' font-weight='700' fill='%23eee' text-anchor='middle'%3EW%3C/text%3E%3C/svg%3E">`;
+
 // Trusted Types (require-trusted-types-for 'script') makes register() a
 // TrustedScriptURL sink, so the URL goes through a 'default' policy that
 // only accepts this origin's /sw.js; the string fallback covers browsers
@@ -54,15 +60,21 @@ const SW_REGISTER = `<script>navigator.serviceWorker&&navigator.serviceWorker.re
 
 function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: string, updatedTs: string | undefined, origin: string): string {
   const dayUrl = `https://en.wikipedia.org/wiki/${titleForIso(iso).replace(/ /g, "_")}`;
-  const updated = updatedTs && updatedTs.length >= 16 ? `Updated ${updatedTs.slice(11, 16)} UTC · ` : "";
+  const updated =
+    updatedTs && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(updatedTs)
+      ? `<time datetime="${updatedTs.slice(0, 16)}">Updated ${updatedTs.slice(11, 16)} UTC</time> · `
+      : "";
   const desc = `News for ${humanDate(iso)} from Wikipedia's Portal:Current events, with links to sources.`;
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<meta name="color-scheme" content="light dark">` +
     `<meta name="wikinews-revid" content="${revid}">` +
     `<meta name="description" content="${desc}">` +
     `<link rel="canonical" href="${origin}/${slugForIso(iso)}">` +
+    `${FAVICON}` +
     `<meta property="og:type" content="website">` +
+    `<meta property="og:url" content="${origin}/${slugForIso(iso)}">` +
     `<meta property="og:title" content="Wikipedia news — ${humanDate(iso)}">` +
     `<meta property="og:description" content="${desc}">` +
     `<title>Wikipedia news — ${humanDate(iso)}</title><style>${CSS}${NAV_CSS}</style></head>` +
@@ -78,9 +90,12 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string, orig
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<meta name="color-scheme" content="light dark">` +
     `<meta name="description" content="${desc}">` +
     `<link rel="canonical" href="${origin}${path}">` +
+    `${FAVICON}` +
     `<meta property="og:type" content="website">` +
+    `<meta property="og:url" content="${origin}${path}">` +
     `<meta property="og:title" content="${title} — Wikipedia news archive">` +
     `<meta property="og:description" content="${desc}">` +
     `<title>${title} — Wikipedia news archive</title><style>${CSS}${NAV_CSS}</style></head>` +
@@ -92,7 +107,7 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string, orig
 
 const NOT_FOUND =
   `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
-  `<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="No Wikipedia news page exists for that date."><title>Not found</title>` +
+  `<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">${FAVICON}<meta name="description" content="No Wikipedia news page exists for that date."><title>Not found</title>` +
   `<style>:root{color-scheme:light dark}body{font:1rem/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}` +
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
   `<body><main><h1>Not found</h1><p>No news for that date.</p></main>${SW_REGISTER}</body></html>`;
@@ -151,7 +166,7 @@ self.addEventListener("fetch", (e) => {
 `;
 
 const RENDER_VERSION = fnv1a(
-  CSS + NAV_CSS + SW_REGISTER + SW_LOGIC + RENDER_SOURCE +
+  CSS + NAV_CSS + FAVICON + SW_REGISTER + SW_LOGIC + RENDER_SOURCE +
   wrapPage.toString() + navHtml.toString() + humanDate.toString() + slugForIso.toString() +
   titleForIso.toString() + titleForDate.toString() + dateFromIso.toString() + isoForDate.toString() +
   MONTHS.join(",") + START_ISO,

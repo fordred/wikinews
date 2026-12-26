@@ -135,8 +135,8 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(new URL(fetchUrls[0].split(" ").slice(1).join(" ")).searchParams.get("rvprop")?.includes("content"));
       const body = await res.text();
       assert.match(body, /<main>/);
-      assert.match(body, new RegExp(`<h1 class="dt">${humanDate(yesterdayIso)}</h1>`));
-      assert.match(body, /Updated 00:00 UTC · Source:/);
+      assert.match(body, new RegExp(`<h1 class="dt"><time datetime="${yesterdayIso}">${humanDate(yesterdayIso)}</time></h1>`));
+      assert.match(body, /<time datetime="\d{4}-\d{2}-\d{2}T00:00">Updated 00:00 UTC<\/time> · Source:/);
       assert.match(body, /Source: <a href="https:\/\/en\.wikipedia\.org\/wiki\/Portal:Current_events\//);
       assert.match(body, /navigator\.serviceWorker&&navigator\.serviceWorker\.register\(window\.trustedTypes\?trustedTypes\.createPolicy\("default",\{createScriptURL:/);
       assert.match(body, /\.createScriptURL\("\/sw\.js"\)/);
@@ -151,6 +151,21 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const scriptBody = body.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
       const scriptHash = createHash("sha256").update(scriptBody).digest("base64");
       assert.ok(csp.includes(`script-src 'sha256-${scriptHash}'`), "CSP script hash must equal sha256 of the inline SW registration body");
+      assert.doesNotMatch(csp, /style-src 'unsafe-inline'/);
+      // Style hashes must equal sha256 of each inline <style> body: day and
+      // archive pages share CSS+NAV_CSS, NOT_FOUND has its own subset. A
+      // stale hash silently drops all styling in real browsers.
+      for (const styleMatch of body.matchAll(/<style>([\s\S]*?)<\/style>/g)) {
+        const styleHash = createHash("sha256").update(styleMatch[1]).digest("base64");
+        assert.ok(csp.includes(`'sha256-${styleHash}'`), "CSP style hash must equal sha256 of the day-page inline style body");
+      }
+      const nfRes = await worker.fetch(new Request("https://wikinews.ford-red.workers.dev/favicon.ico"), env(), ctx);
+      assert.equal(nfRes.status, 404);
+      const nfBody = await nfRes.text();
+      const nfStyle = nfBody.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
+      const nfHash = createHash("sha256").update(nfStyle).digest("base64");
+      assert.ok((nfRes.headers.get("content-security-policy") ?? "").includes(`'sha256-${nfHash}'`), "CSP must carry the NOT_FOUND style hash");
+      assert.match(nfBody, /<link rel="icon" href="data:image\/svg\+xml,/);
       assert.match(res.headers.get("permissions-policy") ?? "", /camera=\(\)/);
       assert.match(csp, /require-trusted-types-for 'script'/);
       assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=31536000/);
@@ -158,11 +173,14 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /<meta name="description" content="News for /);
       assert.match(body, /<link rel="canonical" href="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
       assert.match(body, /<meta property="og:title" content="Wikipedia news — /);
+      assert.match(body, /<meta property="og:url" content="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
+      assert.match(body, /<meta name="color-scheme" content="light dark">/);
+      assert.match(body, /<link rel="icon" href="data:image\/svg\+xml,/);
       assert.match(body, new RegExp(`<title>Wikipedia news — ${humanDate(yesterdayIso)}</title>`));
       assert.match(body, /:root\{color-scheme:light dark\}/);
       assert.match(body, /a:focus-visible\{outline:2px solid currentColor;outline-offset:2px\}/);
       assert.match(body, /font:1rem\/1\.45/);
-      assert.match(body, /min-block-size:24px/);
+      assert.match(body, /min-block-size:44px/);
       assert.ok(!body.includes("aria-disabled="));
       assert.match(body, /<meta property="og:description" content="News for /);
       assert.match(res.headers.get("etag") ?? "", /^"\d+-\d{4}-\d{2}-\d{2}-r[0-9a-f]+"$/);
@@ -312,7 +330,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         assert.equal(res.headers.get("cache-tag"), `wikinews,day-${iso}`);
         const body = await res.text();
         const prevIso = isoForDate(new Date(dateFromIso(iso).getTime() - 86_400_000));
-        assert.match(body, new RegExp(`<h1 class="dt">${humanDate(iso)}</h1>`), iso);
+        assert.match(body, new RegExp(`<h1 class="dt"><time datetime="${iso}">${humanDate(iso)}</time></h1>`), iso);
         assert.match(body, new RegExp(`<a href="/${slugForIso(prevIso)}">← Yesterday</a>`), iso);
         assert.match(body, /<span class="dis">Tomorrow →<\/span>/);
         assert.match(body, /<p>No news for this date\.<\/p>/);
@@ -355,7 +373,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const res = await worker.fetch(new Request("https://wikinews.ford-red.workers.dev/"), env(), ctx);
       assert.equal(res.status, 200);
       const body = await res.text();
-      assert.match(body, new RegExp(`<h1 class="dt">${humanDate(yesterdayIso)}</h1>`));
+      assert.match(body, new RegExp(`<h1 class="dt"><time datetime="${yesterdayIso}">${humanDate(yesterdayIso)}</time></h1>`));
       assert.match(body, /<span class="dis">Tomorrow →<\/span>/);
     });
 
@@ -368,7 +386,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(res.status, 404);
       assert.equal(res.headers.get("cache-tag"), `wikinews,day-${todayIso}`);
       const body = await res.text();
-      assert.match(body, new RegExp(`<h1 class="dt">${humanDate(todayIso)}</h1>`));
+      assert.match(body, new RegExp(`<h1 class="dt"><time datetime="${todayIso}">${humanDate(todayIso)}</time></h1>`));
       assert.match(body, new RegExp(`<a href="/${slugForIso(yesterdayIso)}">← Yesterday</a>`));
       assert.match(body, /<span class="dis">Tomorrow →<\/span>/);
       assert.match(body, /<p>No news for this date\.<\/p>/);
@@ -390,7 +408,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(older.status, 404);
       const olderBody = await older.text();
-      assert.match(olderBody, new RegExp(`<h1 class="dt">${humanDate(olderIso)}</h1>`));
+      assert.match(olderBody, new RegExp(`<h1 class="dt"><time datetime="${olderIso}">${humanDate(olderIso)}</time></h1>`));
       assert.match(olderBody, new RegExp(`<a href="/${slugForIso(yesterdayIso)}">Tomorrow →</a>`));
     });
 
@@ -402,7 +420,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(res.status, 404);
       const body = await res.text();
-      assert.match(body, new RegExp(`<h1 class="dt">${humanDate(todayIso)}</h1>`));
+      assert.match(body, new RegExp(`<h1 class="dt"><time datetime="${todayIso}">${humanDate(todayIso)}</time></h1>`));
       assert.match(body, /<p>No news for this date\.<\/p>/);
       assert.doesNotMatch(body, /<h1>Not found<\/h1>/);
       assert.equal(res.headers.get("cache-tag"), `wikinews,day-${todayIso}`);

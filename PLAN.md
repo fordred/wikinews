@@ -89,7 +89,7 @@ flowchart LR
   non-navigations SWR, runtime cache bounded to 16 entries. Registered
   from every page via a Trusted Types policy + CSP SHA-256 hash.
 - Hardening on all responses: CSP `default-src 'none'` (+ hashed inline
-  script, `worker-src 'self'`, `style-src 'unsafe-inline'`, Trusted
+  script, `worker-src 'self'`, `style-src` (SHA-256 hashes of both inline style bodies), Trusted
   Types), `nosniff`, `Referrer-Policy: same-origin`,
   `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`,
   HSTS (with inert
