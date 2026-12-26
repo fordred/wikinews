@@ -360,6 +360,19 @@ async function handleSitemap(
   return new Response(body, { headers });
 }
 
+/** No-news shell for a missing in-range day: normal day-page chrome, 404. */
+function noNewsResponse(iso: string, todayIso: string, origin: string, method: string): Response {
+  const placeholder = wrapPage(iso, 0, "<p>No news for this date.</p>", todayIso, undefined, origin);
+  return new Response(method === "HEAD" ? null : placeholder, {
+    status: 404,
+    headers: sec({
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=60",
+      "cache-tag": `wikinews,day-${iso}`,
+    }),
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -435,8 +448,8 @@ export default {
     const tomorrowIso = isoMinusDays(todayIso, -1);
     const yesterdayIso = isoMinusDays(todayIso, 1);
 
-    // Dated routes outside the supported range never reach upstream.
-    if ("iso" in route && (route.iso < START_ISO || route.iso > tomorrowIso)) {
+    // Before the archive start: bare 404, never reaches upstream.
+    if ("iso" in route && route.iso < START_ISO) {
       return new Response(NOT_FOUND, {
         status: 404,
         headers: sec({
@@ -445,6 +458,11 @@ export default {
           "cache-tag": `wikinews,day-${route.iso}`,
         }),
       });
+    }
+    // Beyond tomorrow no day page can exist yet (every timezone is at most
+    // tomorrow): render the no-news shell directly, skipping upstream.
+    if ("iso" in route && route.iso > tomorrowIso) {
+      return noNewsResponse(route.iso, todayIso, url.origin, request.method);
     }
 
     const candidates: string[] = "iso" in route ? [route.iso] : [todayIso, yesterdayIso];
@@ -511,15 +529,7 @@ export default {
     // the short negative cache, so the day appears as soon as Wikipedia
     // publishes it and crawlers/SW keep treating it as missing.
     const missIso = "iso" in route ? route.iso : todayIso;
-    const placeholder = wrapPage(missIso, 0, "<p>No news for this date.</p>", todayIso, undefined, url.origin);
-    return new Response(request.method === "HEAD" ? null : placeholder, {
-      status: 404,
-      headers: sec({
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "public, max-age=60",
-        "cache-tag": `wikinews,day-${missIso}`,
-      }),
-    });
+    return noNewsResponse(missIso, todayIso, url.origin, request.method);
   },
 
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {

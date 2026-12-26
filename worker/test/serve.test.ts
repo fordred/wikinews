@@ -157,14 +157,44 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(!rvprop.includes("content"), `unexpected content fetch: ${rvprop}`);
     });
 
-    await t.test("out-of-range dates 404 without upstream calls", async () => {
+    await t.test("pre-archive dates 404 bare without upstream calls", async () => {
       resetStub();
       const { ctx } = fakeCtx();
-      for (const path of ["/19990101", "/20990101"]) {
-        const res = await worker.fetch(new Request(`https://wikinews.ford-red.workers.dev${path}`), env(), ctx);
-        assert.equal(res.status, 404, path);
-        assert.match(await res.text(), /navigator\.serviceWorker&&navigator\.serviceWorker\.register\(/);
+      const res = await worker.fetch(new Request("https://wikinews.ford-red.workers.dev/19990101"), env(), ctx);
+      assert.equal(res.status, 404);
+      const body = await res.text();
+      assert.match(body, /<h1>Not found<\/h1>/);
+      assert.match(body, /<p>No news for that date\.<\/p>/);
+      assert.doesNotMatch(body, /<h1 class="dt">/);
+      assert.match(body, /navigator\.serviceWorker&&navigator\.serviceWorker\.register\(/);
+      assert.equal(fetchUrls.length, 0);
+    });
+
+    await t.test("future dates render no-news shell without upstream calls", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const afterTomorrowIso = isoForDate(new Date(dateFromIso(todayIso).getTime() + 2 * 86_400_000));
+      for (const iso of [afterTomorrowIso, "2099-01-01"]) {
+        const res = await worker.fetch(
+          new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(iso)}`), env(), ctx,
+        );
+        assert.equal(res.status, 404, iso);
+        assert.equal(res.headers.get("cache-tag"), `wikinews,day-${iso}`);
+        const body = await res.text();
+        const prevIso = isoForDate(new Date(dateFromIso(iso).getTime() - 86_400_000));
+        assert.match(body, new RegExp(`<h1 class="dt">${humanDate(iso)}</h1>`), iso);
+        assert.match(body, new RegExp(`<a href="/${slugForIso(prevIso)}">← Yesterday</a>`), iso);
+        assert.match(body, /<span aria-disabled="true">Tomorrow →<\/span>/);
+        assert.match(body, /<p>No news for this date\.<\/p>/);
+        assert.doesNotMatch(body, /<h1>Not found<\/h1>/);
       }
+
+      // HEAD gets headers only.
+      const head = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(afterTomorrowIso)}`, { method: "HEAD" }), env(), ctx,
+      );
+      assert.equal(head.status, 404);
+      assert.equal(await head.text(), "");
       assert.equal(fetchUrls.length, 0);
     });
 
