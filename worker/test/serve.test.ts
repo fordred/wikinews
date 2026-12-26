@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import worker, { cacheControlFor } from "../src/index.js";
-import { pollInvalidator, textLength } from "../src/ingest.js";
+import { pollInvalidator, revidOnly, textLength } from "../src/ingest.js";
 import {
   allDayIsos, dateFromIso, humanDate, isoForDate, slugForIso, titleForIso,
 } from "../src/dates.js";
@@ -53,6 +53,7 @@ const yesterdayTitle = titleForIso(yesterdayIso);
 
 let pages: Record<string, PageSpec> = {};
 let rcEvents: unknown[] = [];
+let rcPage2: unknown[] | null = null;
 let fetchUrls: string[] = [];
 const realFetch = globalThis.fetch;
 
@@ -64,7 +65,10 @@ function installFetchStub() {
     const u = new URL(url);
     const p = u.searchParams;
     if (p.get("list") === "recentchanges") {
-      return Response.json({ query: { recentchanges: rcEvents } });
+      if (p.has("rccontinue") && rcPage2) return Response.json({ query: { recentchanges: rcPage2 } });
+      return rcPage2
+        ? Response.json({ query: { recentchanges: rcEvents }, continue: { rccontinue: "TOKEN2" } })
+        : Response.json({ query: { recentchanges: rcEvents } });
     }
     const titles = (p.get("titles") ?? "").split("|").filter(Boolean);
     const isContent = (p.get("rvprop") ?? "").includes("content");
@@ -82,6 +86,7 @@ function installFetchStub() {
 function resetStub() {
   pages = {};
   rcEvents = [];
+  rcPage2 = null;
   fetchUrls = [];
 }
 
@@ -562,7 +567,9 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         cache: { purge: async () => { throw new Error("purge boom"); } },
       } as never;
       const r1 = await pollInvalidator({ KV: kv } as never, failCtx);
-      assert.equal(r1.changed, 1);
+      // Detected but not applied: PollResult.changed reports applied only.
+      assert.equal(r1.changed, 0);
+      assert.equal(r1.purgedTags, 0);
       assert.equal(r1.warmed, 0);
       assert.equal(kv.map.get(`rev:${yesterdayIso}`), "199");
 
@@ -574,6 +581,103 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
 
       const r3 = await pollInvalidator({ KV: kv } as never, ctx);
       assert.equal(r3.changed, 0);
+    });
+
+    await t.test("failed purge does not advance the revid registry; next poll retries", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 100, content: wt("t") },
+        [yesterdayTitle]: { revid: 200, content: wt("y") },
+      };
+      const kv = new FakeKV();
+      const { ctx, purges } = fakeCtx();
+      let purgeStatus = 500;
+      const purgeBodies: string[] = [];
+      const SELF = {
+        fetch: async (input: string, init?: RequestInit) => {
+          if (String(input).includes("/__admin/purge")) {
+            purgeBodies.push(String(init?.body ?? ""));
+            return new Response("no", { status: purgeStatus });
+          }
+          return new Response("warm-ok");
+        },
+      };
+      const pollEnv = { KV: kv, ADMIN_TOKEN: "test-token", SELF } as never;
+      const r1 = await pollInvalidator(pollEnv, ctx);
+      assert.equal(r1.changed, 0);
+      assert.equal(r1.purgedTags, 0);
+      assert.equal(kv.map.has(`rev:${todayIso}`), false);
+      assert.equal(kv.map.has(`rev:${yesterdayIso}`), false);
+      // ctx.cache fallback was attempted, but with a token set the
+      // local-only fallback must not advance the registry.
+      assert.equal(purges.length, 1);
+      purgeStatus = 200;
+      const r2 = await pollInvalidator(pollEnv, ctx);
+      assert.equal(r2.changed, 2);
+      assert.equal(kv.map.get(`rev:${todayIso}`), "100");
+      assert.equal(kv.map.get(`rev:${yesterdayIso}`), "200");
+      assert.equal(purges.length, 1);
+      assert.ok(purgeBodies.some((b) => b.includes(`day-${todayIso}`)));
+    });
+
+    await t.test("recentchanges second page contributes historical day edits", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 100, content: wt("t") },
+        [yesterdayTitle]: { revid: 200, content: wt("y") },
+      };
+      rcEvents = [{ title: yesterdayTitle, type: "edit", revid: 201, timestamp: "2026-01-01T00:00:00Z" }];
+      rcPage2 = [{ title: "Portal:Current events/2025 January 15", type: "edit", revid: 555, timestamp: "2026-01-01T00:00:00Z" }];
+      const kv = new FakeKV();
+      const { ctx, purges } = fakeCtx();
+      const r = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r.rcEvents, 2);
+      assert.equal(r.changed, 3);
+      assert.equal(kv.map.get("rev:2025-01-15"), "555");
+      assert.ok(purges.flat().includes("day-2025-01-15"));
+    });
+
+    await t.test("quiet poll refreshes a stale meta:lastpoll heartbeat, leaves a fresh one", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 100, content: wt("t") },
+        [yesterdayTitle]: { revid: 200, content: wt("y") },
+      };
+      const kv = new FakeKV();
+      await kv.put(`rev:${todayIso}`, "100");
+      await kv.put(`rev:${yesterdayIso}`, "200");
+      await kv.put("meta:lastpoll", JSON.stringify({ at: new Date(Date.now() - 2 * 3_600_000).toISOString(), changed: 7 }));
+      const { ctx, purges } = fakeCtx();
+      const putsBefore = kv.puts;
+      const r1 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r1.changed, 0);
+      assert.equal(kv.puts, putsBefore + 1);
+      const lp = JSON.parse(kv.map.get("meta:lastpoll") ?? "{}") as { changed: number; at: string };
+      assert.equal(lp.changed, 0);
+      assert.ok(Date.now() - Date.parse(lp.at) < 60_000);
+      const r2 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r2.changed, 0);
+      assert.equal(kv.puts, putsBefore + 1);
+      assert.equal(purges.length, 0);
+    });
+
+    await t.test("apiJson retries once after 503 and sends an abort signal", async () => {
+      resetStub();
+      let calls = 0;
+      const signals: unknown[] = [];
+      globalThis.fetch = (async (_input: unknown, init?: { signal?: unknown }) => {
+        calls++;
+        signals.push(init?.signal);
+        if (calls === 1) return new Response("busy", { status: 503 });
+        return Response.json({ query: { pages: [{ title: todayTitle, revisions: [{ revid: 42 }] }] } });
+      }) as never;
+      try {
+        assert.equal(await revidOnly(todayTitle), 42);
+      } finally {
+        installFetchStub();
+      }
+      assert.equal(calls, 2);
+      assert.ok(signals.every((s) => s instanceof AbortSignal));
     });
 
     await t.test("scheduled logs the poll result only when something changed", async () => {

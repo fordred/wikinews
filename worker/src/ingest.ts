@@ -15,6 +15,21 @@ const API = "https://en.wikipedia.org/w/api.php";
 const UA = "wikinews-worker/2.0 (https://github.com/fordred/wikinews; ford.red@gmail.com)";
 const SITE_ORIGIN = "https://wikinews.ford-red.workers.dev";
 
+/** Bound every upstream/self fetch: a hung Wikipedia must surface as an
+ * error (triggering stale-if-error / retry next poll), not hang the
+ * request or cron invocation. */
+const FETCH_TIMEOUT_MS = 5_000;
+/** Quiet polls refresh meta:lastpoll at most this often (heartbeat), so
+ * /__admin/status can distinguish a dead cron from no edits without
+ * burning the 1k/day KV write quota (≤48 writes/day). */
+const LASTPOLL_HEARTBEAT_MS = 30 * 60_000;
+/** Brief pause between the two apiJson attempts (rate-limit backoff). */
+function retryPause(): Promise<void> {
+  // Executor form: Promise.withResolvers is absent from the ES2022 lib
+  // typing this project compiles against (TS2550).
+  return new Promise((resolve) => setTimeout(resolve, 250));
+}
+
 interface WikiPage {
   title: string;
   missing?: boolean;
@@ -22,14 +37,35 @@ interface WikiPage {
 }
 interface WikiResp {
   query?: { pages?: WikiPage[]; recentchanges?: RcEvent[] };
+  continue?: { rccontinue?: string };
 }
 
 async function apiJson(params: string): Promise<WikiResp> {
-  const resp = await fetch(`${API}?${params}&format=json&formatversion=2&maxlag=5`, {
-    headers: { "User-Agent": UA, "Accept-Encoding": "gzip" },
-  });
-  if (!resp.ok) throw new Error(`Wikipedia API ${resp.status} for ${params.slice(0, 60)}`);
-  return (await resp.json()) as WikiResp;
+  const url = `${API}?${params}&format=json&formatversion=2&maxlag=5`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let retryable = true;
+    try {
+      const resp = await fetch(url, {
+        headers: { "User-Agent": UA, "Accept-Encoding": "gzip" },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if ((resp.status === 429 || resp.status === 503) && attempt === 0) {
+        // Wikimedia rate-limit / maxlag=5 shed: drain, brief pause, retry once.
+        await resp.text().catch(() => undefined);
+        await retryPause();
+        continue;
+      }
+      if (!resp.ok) {
+        retryable = false;
+        throw new Error(`Wikipedia API ${resp.status} for ${params.slice(0, 60)}`);
+      }
+      return (await resp.json()) as WikiResp;
+    } catch (e) {
+      if (!retryable || attempt === 1) throw e;
+      await retryPause();
+    }
+  }
+  throw new Error("unreachable");
 }
 
 /** Latest revid for one day title, or null if the page does not exist. */
@@ -120,7 +156,8 @@ export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<
  * edge 404, no invocation), so route via the SELF service binding when
  * present; fall back to global fetch where no binding exists (tests). */
 function selfFetch(env: Env, url: string, init?: RequestInit): Promise<Response> {
-  return env.SELF ? env.SELF.fetch(url, init) : fetch(url, init);
+  const withTimeout: RequestInit = { ...init, signal: init?.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS) };
+  return env.SELF ? env.SELF.fetch(url, withTimeout) : fetch(url, withTimeout);
 }
 
 async function getRegistryRev(env: Env, iso: string): Promise<number | null> {
@@ -153,10 +190,24 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   let rcCount = 0;
   try {
     const rcstart = new Date(now.getTime() - 10 * 60_000).toISOString().replace(/\.\d+Z$/, "Z");
-    const rc = await apiJson(
-      `action=query&list=recentchanges&rcnamespace=100&rcstart=${encodeURIComponent(rcstart)}&rcdir=newer&rclimit=500&rcprop=title%7Ctimestamp%7Cids%7Ctype`,
-    );
-    const events = rc.query?.recentchanges ?? [];
+    // Paginate with rccontinue: one 500-event page over the whole Portal
+    // namespace can truncate the 10-min window (rcdir=newer returns the
+    // oldest first), permanently dropping historical-day edits behind
+    // the cut. Cap at 5 pages (2,500 events / 5 subrequests); sustained
+    // volume beyond that still leaves today/yesterday covered by the
+    // forced revid check above.
+    const events: RcEvent[] = [];
+    let rccontinue: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const cont = rccontinue ? `&rccontinue=${encodeURIComponent(rccontinue)}` : "";
+      const rc = await apiJson(
+        `action=query&list=recentchanges&rcnamespace=100&rcstart=${encodeURIComponent(rcstart)}${cont}&rcdir=newer&rclimit=500&rcprop=title%7Ctimestamp%7Cids%7Ctype`,
+      );
+      const batch = rc.query?.recentchanges ?? [];
+      events.push(...batch);
+      rccontinue = rc.continue?.rccontinue;
+      if (!rccontinue || batch.length === 0) break;
+    }
     rcCount = events.length;
     for (const [title, e] of filterDayChanges(events)) {
       if (e.type === "delete") latest.set(title, null);
@@ -224,7 +275,13 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         console.error("purge endpoint failed", String(e).slice(0, 200));
       }
     }
-    purgedOk = purgedViaEndpoint || (await purgeTags(ctx, uniqueTags));
+    let fallbackOk = false;
+    if (!purgedViaEndpoint) fallbackOk = await purgeTags(ctx, uniqueTags);
+    // Advance the registry only on a purge that actually evicts globally:
+    // endpoint success, or the ctx.cache fallback when no token is set
+    // (with a token set but the endpoint down, the local-PoP-only fallback
+    // must not advance it — the next poll retries the endpoint purge).
+    purgedOk = purgedViaEndpoint || (!token && fallbackOk);
   }
   if (!purgedOk) {
     console.error("purge failed; revid registry not updated, will retry next poll", uniqueTags);
@@ -234,11 +291,29 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       else await env.KV.put(`rev:${p.iso}`, String(p.revid));
     }
   }
-  if (changed > 0 && purgedOk) {
+  // meta:lastpoll: record applied changes; on quiet polls refresh it at
+  // most every LASTPOLL_HEARTBEAT_MS so status shows cron liveness.
+  let heartbeatDue = true;
+  try {
+    const raw = await env.KV.get("meta:lastpoll");
+    const parsed = raw ? (JSON.parse(raw) as { at?: unknown }) : null;
+    const atMs = typeof parsed?.at === "string" ? Date.parse(parsed.at) : Number.NaN;
+    heartbeatDue = !Number.isFinite(atMs) || Date.now() - atMs >= LASTPOLL_HEARTBEAT_MS;
+  } catch (e) {
+    console.error("lastpoll read failed", String(e).slice(0, 200));
+  }
+  if ((purgedOk && changed > 0) || heartbeatDue) {
     try {
       await env.KV.put(
         "meta:lastpoll",
-        JSON.stringify({ at: new Date().toISOString(), changed, checked: latest.size, rcEvents: rcCount, purgedTags: uniqueTags.length }),
+        JSON.stringify({
+          at: new Date().toISOString(),
+          changed: purgedOk ? changed : 0,
+          ...(!purgedOk ? { pendingChanged: changed } : {}),
+          checked: latest.size,
+          rcEvents: rcCount,
+          purgedTags: purgedOk ? uniqueTags.length : 0,
+        }),
       );
     } catch (e) {
       console.error("lastpoll store failed", String(e).slice(0, 200));
@@ -272,5 +347,12 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       console.error("warm failed", iso, String(e).slice(0, 200));
     }
   }
-  return { kind: "poll", rcEvents: rcCount, checked: latest.size, changed, purgedTags: uniqueTags.length, warmed: purgedOk ? Math.min(warmIsos.length, 2) : 0 };
+  return {
+    kind: "poll",
+    rcEvents: rcCount,
+    checked: latest.size,
+    changed: purgedOk ? changed : 0,
+    purgedTags: purgedOk ? uniqueTags.length : 0,
+    warmed: purgedOk ? Math.min(warmIsos.length, 2) : 0,
+  };
 }
