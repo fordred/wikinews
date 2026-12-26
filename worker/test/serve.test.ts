@@ -608,6 +608,40 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(selfCalls.some((c) => c.method === "GET" && c.url.includes(slugForIso(yesterdayIso))));
       assert.ok(!fetchUrls.some((u) => u.includes("__admin/purge")));
 
+      // Warm 404 is the empty-shell designed not-found: no warn (it would
+      // become a Workers Observability issue). Other statuses still warn.
+      rcEvents = [];
+      pages = {
+        [todayTitle]: { revid: 700, content: wt("warm404") },
+        [yesterdayTitle]: { revid: 201, content: wt("y3") },
+      };
+      const warmKv = new FakeKV();
+      warmKv.map.set(`rev:${yesterdayIso}`, "201");
+      let warmStatus = 404;
+      const warmSELF = {
+        fetch: async () => new Response("warm", { status: warmStatus }),
+      };
+      const warmWarns: string[] = [];
+      const origWarn = console.warn;
+      console.warn = (...args: unknown[]) => { warmWarns.push(args.map(String).join(" ")); };
+      try {
+        const w1 = await pollInvalidator({ KV: warmKv, SELF: warmSELF } as never, ctx);
+        assert.equal(w1.changed, 1);
+        assert.equal(w1.warmed, 1);
+        assert.deepEqual(warmWarns, []);
+
+        pages[todayTitle] = { revid: 701, content: wt("warm500") };
+        warmStatus = 500;
+        const w2 = await pollInvalidator({ KV: warmKv, SELF: warmSELF } as never, ctx);
+        assert.equal(w2.changed, 1);
+        assert.deepEqual(warmWarns, [`warm failed ${todayIso} 500`]);
+      } finally {
+        console.warn = origWarn;
+      }
+      // Restore the shared stub state the following block expects.
+      pages[yesterdayTitle] = { revid: 202, content: wt("y3") };
+      rcEvents = [{ title: yesterdayTitle, type: "edit", revid: 202, timestamp: "2026-01-01T00:00:00Z" }];
+
       // A today-only change must not purge archive/sitemap (rollover only)
       // and must not write any sitemap KV copy. KV puts = rev only:
       // the lastpoll change-write is throttled to 5 min and the previous

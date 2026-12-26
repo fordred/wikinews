@@ -523,9 +523,11 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
     try {
       const r = await selfFetch(env, `${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });
       await drainResponse(r);
-      // 404 is expected while today's page is still an empty shell
-      // (handler's designed not-found); keep it visible but not an error.
-      if (!r.ok) console.warn("warm failed", iso, r.status);
+      // 404 is the handler's designed not-found for an empty-shell day
+      // (page created, no news yet): the warm simply has nothing to cache
+      // yet. Warning here turns every empty-shell edit into a Workers
+      // Observability issue, so only warn on real warm failures.
+      if (!r.ok && r.status !== 404) console.warn("warm failed", iso, r.status);
     } catch (e) {
       console.error("warm failed", iso, String(e).slice(0, 200));
     }
