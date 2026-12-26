@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
-import worker, { cacheControlFor } from "../src/index.js";
+import worker, { cacheControlFor, cdnCacheControlFor } from "../src/index.js";
 import { pollInvalidator, revidOnly, textLength } from "../src/ingest.js";
 import {
   allDayIsos, dateFromIso, humanDate, isoForDate, slugForIso, titleForIso,
@@ -420,10 +420,21 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
     });
 
     await t.test("cacheControlFor hot vs historical", () => {
-      assert.match(cacheControlFor(todayIso, todayIso), /max-age=30, s-maxage=60/);
-      assert.match(cacheControlFor(yesterdayIso, todayIso), /max-age=300, s-maxage=300, stale-while-revalidate=3600/);
+      // Browser header: max-age only (no s-maxage, which would disable
+      // stale-while-revalidate/stale-if-error at shared caches).
+      assert.equal(cacheControlFor(todayIso, todayIso), "public, max-age=30, stale-while-revalidate=120, stale-if-error=86400");
+      assert.equal(cacheControlFor(yesterdayIso, todayIso), "public, max-age=300, stale-while-revalidate=3600, stale-if-error=86400");
       const older = isoForDate(new Date(dateFromIso(todayIso).getTime() - 2 * 86_400_000));
-      assert.match(cacheControlFor(older, todayIso), /max-age=300, s-maxage=3600/);
+      assert.equal(cacheControlFor(older, todayIso), "public, max-age=300, stale-while-revalidate=86400, stale-if-error=604800");
+      // Edge header (Cloudflare-CDN-Cache-Control): former s-maxage values
+      // as max-age, same stale windows as the browser header.
+      assert.equal(cdnCacheControlFor(todayIso, todayIso), "public, max-age=60, stale-while-revalidate=120, stale-if-error=86400");
+      assert.equal(cdnCacheControlFor(yesterdayIso, todayIso), "public, max-age=300, stale-while-revalidate=3600, stale-if-error=86400");
+      assert.equal(cdnCacheControlFor(older, todayIso), "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=604800");
+      // No s-maxage anywhere stale-serving is expected.
+      for (const cc of [cacheControlFor(todayIso, todayIso), cdnCacheControlFor(todayIso, todayIso)]) {
+        assert.doesNotMatch(cc, /s-maxage/);
+      }
     });
 
     await t.test("admin purge requires the env token", async () => {
@@ -663,7 +674,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         warmStatus = 500;
         const w2 = await pollInvalidator({ KV: warmKv, SELF: warmSELF } as never, ctx);
         assert.equal(w2.changed, 1);
-        assert.deepEqual(warmWarns, [`warm failed ${todayIso} 500`]);
+        assert.deepEqual(warmWarns, [JSON.stringify({ msg: "warm failed", iso: todayIso, status: 500 })]);
       } finally {
         console.warn = origWarn;
       }

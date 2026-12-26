@@ -101,10 +101,14 @@ flowchart LR
   with `Updated HH:MM UTC` from the revision timestamp (CC BY-SA).
   Nav at top: ← Yesterday, centered date, Tomorrow → (disabled when the
   adjacent page cannot exist yet).
-- TTLs: today `max-age=30, s-maxage=60, SWR 120, stale-if-error 86400`;
-  yesterday `300/300, SWR 3600, stale-if-error 86400`; historical
-  browser `max-age=300` with edge `s-maxage=3600, SWR 86400,
-  stale-if-error 604800` (cross-version caching on).
+- TTLs: browser `Cache-Control` carries `max-age` only (today 30,
+  yesterday/historical 300); edge freshness is the former `s-maxage`
+  values (60/300/3600) sent as `max-age` in
+  `Cloudflare-CDN-Cache-Control` — `s-maxage` itself implies
+  proxy-revalidate and disables edge SWR/stale-if-error (RFC 9111
+  §4.2.4). SWR/stale-if-error windows unchanged (today 120/86400,
+  yesterday 3600/86400, historical 86400/604800; cross-version
+  caching on).
   (Edge may strip `ETag`/`Cache-Tag` client-side; cache layer still
   revalidates correctly — observed.)
 

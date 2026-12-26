@@ -163,16 +163,35 @@ const SW_JS = `const CACHE = "${SW_CACHE}";${SW_LOGIC}`;
 // non-handler entry exports ("Incorrect type for map entry"). Deploy
 // tooling reads SW_CACHE from a throwaway appended-export bundle copy.
 
+/** Browser-facing Cache-Control. No `s-maxage`: per RFC 9111 §4.2.4 it
+ * implies proxy-revalidate for shared caches, which disables
+ * stale-while-revalidate/stale-if-error at the edge — Workers Cache
+ * documents the same. Edge freshness therefore goes in the separate
+ * Cloudflare-CDN-Cache-Control header (max-age based, stripped by
+ * Cloudflare, highest precedence). */
 export function cacheControlFor(iso: string, todayIso: string): string {
   if (iso >= todayIso) {
-    return "public, max-age=30, s-maxage=60, stale-while-revalidate=120, stale-if-error=86400";
+    return "public, max-age=30, stale-while-revalidate=120, stale-if-error=86400";
   }
   if (iso === isoMinusDays(todayIso, 1)) {
     // Yesterday: documented 300/300. Tag purge handles edits within ~1 min,
     // so today's aggressive TTL bought nothing here but 10x revalidations.
-    return "public, max-age=300, s-maxage=300, stale-while-revalidate=3600, stale-if-error=86400";
+    return "public, max-age=300, stale-while-revalidate=3600, stale-if-error=86400";
   }
-  return "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800";
+  return "public, max-age=300, stale-while-revalidate=86400, stale-if-error=604800";
+}
+
+/** Edge-facing Cache-Control for Cloudflare-CDN-Cache-Control: the
+ * former s-maxage values, expressed as max-age so SWR/stale-if-error
+ * stay in effect at the edge. */
+export function cdnCacheControlFor(iso: string, todayIso: string): string {
+  if (iso >= todayIso) {
+    return "public, max-age=60, stale-while-revalidate=120, stale-if-error=86400";
+  }
+  if (iso === isoMinusDays(todayIso, 1)) {
+    return "public, max-age=300, stale-while-revalidate=3600, stale-if-error=86400";
+  }
+  return "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=604800";
 }
 
 /** Day-page ETag. Includes todayIso because the rendered nav (Tomorrow
@@ -220,7 +239,7 @@ function fnv1a(s: string): string {
 
 function handleArchive(request: Request, route: ArchiveRoute, todayIso: string): Response {
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD", "cache-control": "no-store" }) });
   }
   let title: string;
   let bodyHtml: string;
@@ -247,7 +266,8 @@ function handleArchive(request: Request, route: ArchiveRoute, todayIso: string):
   const headers = sec({
     "content-type": "text/html; charset=utf-8",
     etag,
-    "cache-control": "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800",
+    "cache-control": "public, max-age=300, stale-while-revalidate=86400, stale-if-error=604800",
+    "cloudflare-cdn-cache-control": "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=604800",
     "cache-tag": tags.join(","),
   });
   if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
@@ -315,7 +335,7 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   if (request.method !== "POST") {
     return adminJson(request, { error: "method not allowed" }, 405);
   }
-  const auth = adminAuth(request, env);
+  const auth = await adminAuth(request, env);
   if (!auth.ok) {
     return adminJson(request, { error: auth.status === 404 ? "not found" : "forbidden" }, auth.status);
   }
@@ -332,7 +352,7 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
     if (e instanceof AdminBodyTooLargeError) {
       return adminJson(request, { error: `request body too large: chunk purge requests (max ${MAX_ADMIN_BODY_BYTES} bytes)` }, 413);
     }
-    console.error("admin purge: invalid JSON body", String(e).slice(0, 200));
+    console.error(JSON.stringify({ msg: "admin purge: invalid JSON body", error: String(e).slice(0, 200) }));
     return adminJson(request, { error: "invalid JSON body" }, 400);
   }
   for (const key of ["tags", "days", "urls"] as const) {
@@ -389,7 +409,7 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   if (urls.length) {
     const cache = ctx.cache;
     if (!cache?.purge) {
-      console.error("admin purge by URL unavailable (no ctx.cache.purge)", urls);
+      console.error(JSON.stringify({ msg: "admin purge by URL unavailable (no ctx.cache.purge)", urls }));
       purgeFailed = true;
     } else {
       try {
@@ -398,11 +418,11 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
         // also covers a day slug's .html variant — a harmless over-purge.
         const result = await cache.purge({ pathPrefixes: urls.map((u) => new URL(u).pathname) });
         if (!result.success) {
-          console.error("admin purge by URL rejected", JSON.stringify(result.errors).slice(0, 200));
+          console.error(JSON.stringify({ msg: "admin purge by URL rejected", errors: JSON.stringify(result.errors).slice(0, 200) }));
           purgeFailed = true;
         }
       } catch (e) {
-        console.error("admin purge by URL failed", String(e).slice(0, 200));
+        console.error(JSON.stringify({ msg: "admin purge by URL failed", error: String(e).slice(0, 200) }));
         purgeFailed = true;
       }
     }
@@ -413,31 +433,44 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   return adminJson(request, { purged: tags, purgedUrls: urls });
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < b.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+/** Constant-time secret compare: hash both sides to fixed-size digests
+ * first (no length leak, no early exit), then WebCrypto compare. */
+async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [ah, bh] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  // workerd exposes SubtleCrypto.timingSafeEqual; Node (unit tests) may
+  // not. Digests are fixed-size, so a non-early-exit XOR fold over them
+  // is equally constant-time where the native API is absent.
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(ah, bh);
   }
+  const x = new Uint8Array(ah);
+  const y = new Uint8Array(bh);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
   return diff === 0;
 }
 
 type AdminAuth = { ok: true } | { ok: false; status: 404 | 403 };
 
-function adminAuth(request: Request, env: Env): AdminAuth {
+async function adminAuth(request: Request, env: Env): Promise<AdminAuth> {
   const stored = env.ADMIN_TOKEN ?? null;
   if (!stored) return { ok: false, status: 404 };
   const supplied =
     (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "") ||
     request.headers.get("x-admin-token") ||
     "";
-  return timingSafeEqualStr(supplied, stored) ? { ok: true } : { ok: false, status: 403 };
+  return (await timingSafeEqualStr(supplied, stored)) ? { ok: true } : { ok: false, status: 403 };
 }
 
 async function handleAdminStatus(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return adminJson(request, { error: "method not allowed" }, 405);
   }
-  const auth = adminAuth(request, env);
+  const auth = await adminAuth(request, env);
   if (!auth.ok) {
     return adminJson(request, { error: auth.status === 404 ? "not found" : "forbidden" }, auth.status);
   }
@@ -470,7 +503,7 @@ async function handleAdminStatus(request: Request, env: Env): Promise<Response> 
         cursor = listed.list_complete === false ? listed.cursor : undefined;
       } while (cursor);
     } catch (e) {
-      console.error("status: KV list failed", String(e).slice(0, 200));
+      console.error(JSON.stringify({ msg: "status: KV list failed", error: String(e).slice(0, 200) }));
       return adminJson(request, { error: "registry unavailable" }, 503);
     }
   }
@@ -480,14 +513,14 @@ async function handleAdminStatus(request: Request, env: Env): Promise<Response> 
     if (raw) lastPoll = JSON.parse(raw);
   } catch (e) {
     degraded = true;
-    console.error("status: lastpoll read failed", String(e).slice(0, 200));
+    console.error(JSON.stringify({ msg: "status: lastpoll read failed", error: String(e).slice(0, 200) }));
   }
   return adminJson(request, { today: isoForDate(new Date()), ...(full ? { registry } : {}), lastPoll, ...(degraded ? { degraded: true } : {}) });
 }
 
 function handleRobots(request: Request, origin: string): Response {
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD", "cache-control": "no-store" }) });
   }
   const body = `User-agent: *\nAllow: /\nDisallow: /__admin/\nSitemap: ${origin}/sitemap.xml\n`;
   const etag = `"robots-${fnv1a(body)}"`;
@@ -507,14 +540,15 @@ async function handleSitemap(
   request: Request, origin: string,
 ): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+    return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD", "cache-control": "no-store" }) });
   }
   const todayIso = isoForDate(new Date());
   const etag = `"sitemap-${todayIso}"`;
   const headers = sec({
     "content-type": "application/xml; charset=utf-8",
     etag,
-    "cache-control": "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800",
+    "cache-control": "public, max-age=300, stale-while-revalidate=86400, stale-if-error=604800",
+    "cloudflare-cdn-cache-control": "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=604800",
     "cache-tag": "wikinews,sitemap,archive",
   });
   if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
@@ -562,11 +596,11 @@ export default {
       // "//evil.example/?x=1", backslash-normalised by the URL parser)
       // would otherwise become a scheme-relative off-origin redirect.
       const location = `/${url.pathname.replace(/^\/+/, "")}`;
-      return new Response(null, { status: 302, headers: sec({ location }) });
+      return new Response(null, { status: 302, headers: sec({ location, "cache-control": "no-store" }) });
     }
     if (url.pathname === "/sw.js") {
       if (request.method !== "GET" && request.method !== "HEAD") {
-        return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+        return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD", "cache-control": "no-store" }) });
       }
       // Worker CSP, not the document one: default-src 'none' would block the
       // SW context's own fetch() (connect-src fallback), failing install at
@@ -610,7 +644,7 @@ export default {
       });
     }
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
+      return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD", "cache-control": "no-store" }) });
     }
 
     const tomorrowIso = isoMinusDays(todayIso, -1);
@@ -673,6 +707,7 @@ export default {
                   "content-type": "text/html; charset=utf-8",
                   etag,
                   "cache-control": cacheControlFor(iso, todayIso),
+                  "cloudflare-cdn-cache-control": cdnCacheControlFor(iso, todayIso),
                   "cache-tag": tags.join(","),
                 }),
               });
@@ -689,6 +724,7 @@ export default {
               "content-type": "text/html; charset=utf-8",
               etag,
               "cache-control": cacheControlFor(iso, todayIso),
+              "cloudflare-cdn-cache-control": cdnCacheControlFor(iso, todayIso),
               "cache-tag": tags.join(","),
             });
             if (conditional && ifNoneMatchMatches(inm, etag)) {
@@ -715,6 +751,7 @@ export default {
           "content-type": "text/html; charset=utf-8",
           etag,
           "cache-control": cacheControlFor(iso, todayIso),
+          "cloudflare-cdn-cache-control": cdnCacheControlFor(iso, todayIso),
           "cache-tag": tags.join(","),
         });
         if (conditional && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
@@ -726,9 +763,9 @@ export default {
       } catch (e) {
         upstreamFailed = true;
         if (e instanceof OversizedWikitextError) {
-          console.error("oversized wikitext", title, e.wikitextLength);
+          console.error(JSON.stringify({ msg: "oversized wikitext", title, wikitextLength: e.wikitextLength }));
         } else {
-          console.error("upstream fetch failed", title, String(e).slice(0, 200));
+          console.error(JSON.stringify({ msg: "upstream fetch failed", title, error: String(e).slice(0, 200) }));
         }
         continue;
       }
@@ -758,7 +795,7 @@ export default {
     ctx.waitUntil(
       pollInvalidator(env, ctx)
         .then((r) => { if (r.changed > 0 || r.degraded) console.log(JSON.stringify(r)); })
-        .catch((e) => console.error("scheduled job failed", event.cron, String(e).slice(0, 500))),
+        .catch((e) => console.error(JSON.stringify({ msg: "scheduled job failed", cron: event.cron, error: String(e).slice(0, 500) }))),
     );
   },
 } satisfies ExportedHandler<Env>;

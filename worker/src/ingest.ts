@@ -241,11 +241,11 @@ async function pollUpstream(now: Date): Promise<PollUpstream> {
     }
   } catch (e) {
     error = String(e).slice(0, 200);
-    console.error("poll: upstream failed", error);
+    console.error(JSON.stringify({ msg: "poll: upstream failed", error }));
   }
   if (truncated && error === null) {
     error = "recentchanges truncated after 5 pages (10-min window not fully scanned)";
-    console.error("poll: upstream failed", error);
+    console.error(JSON.stringify({ msg: "poll: upstream failed", error }));
   }
   return { latest, events, firstPageOk, error };
 }
@@ -268,7 +268,7 @@ function chunks<T>(items: T[], size: number): T[][] {
 export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<boolean> {
   const cache = ctx.cache;
   if (!cache?.purge) {
-    console.error("cache purge unavailable (no ctx.cache.purge)", tags);
+    console.error(JSON.stringify({ msg: "cache purge unavailable (no ctx.cache.purge)", tags }));
     return false;
   }
   try {
@@ -278,12 +278,12 @@ export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<
     // Treating resolution as success would advance the registry past
     // entries that were never evicted, with no retry next poll.
     if (!result.success) {
-      console.error("cache purge rejected", tags, JSON.stringify(result.errors).slice(0, 200));
+      console.error(JSON.stringify({ msg: "cache purge rejected", tags, errors: JSON.stringify(result.errors).slice(0, 200) }));
       return false;
     }
     return true;
   } catch (e) {
-    console.error("cache purge failed", tags, String(e).slice(0, 200));
+    console.error(JSON.stringify({ msg: "cache purge failed", tags, error: String(e).slice(0, 200) }));
     return false;
   }
 }
@@ -358,7 +358,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
     rollover = parsed?.day !== todayIso;
   } catch (e) {
     lastPollReadFailed = true;
-    console.error("lastpoll read failed", String(e).slice(0, 200));
+    console.error(JSON.stringify({ msg: "lastpoll read failed", error: String(e).slice(0, 200) }));
   }
 
   const tags: string[] = [];
@@ -379,7 +379,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
           regs.set(iso, await getRegistryRev(env, iso));
         } catch (e) {
           registryReadFailed = true;
-          console.error("registry read failed", iso, String(e).slice(0, 200));
+          console.error(JSON.stringify({ msg: "registry read failed", iso, error: String(e).slice(0, 200) }));
           regs.set(iso, null);
         }
       },
@@ -432,12 +432,12 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
           await drainResponse(r);
           if (!r.ok) {
             purgedViaEndpoint = false;
-            console.error("purge endpoint failed", r.status);
+            console.error(JSON.stringify({ msg: "purge endpoint failed", status: r.status }));
             break;
           }
         } catch (e) {
           purgedViaEndpoint = false;
-          console.error("purge endpoint failed", String(e).slice(0, 200));
+          console.error(JSON.stringify({ msg: "purge endpoint failed", error: String(e).slice(0, 200) }));
           break;
         }
       }
@@ -459,7 +459,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
     purgedOk = purgedViaEndpoint || (!token && fallbackOk);
   }
   if (!purgedOk) {
-    console.error("purge failed; revid registry not updated, will retry next poll", uniqueTags);
+    console.error(JSON.stringify({ msg: "purge failed; revid registry not updated, will retry next poll", tags: uniqueTags }));
   }
   // Registry writes are individually guarded: a KV quota/transient failure
   // is recorded as degraded state, not a rejected poll after a successful
@@ -473,7 +473,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         else await env.KV.put(`rev:${p.iso}`, String(p.revid), { metadata: { revid: p.revid } });
       } catch (e) {
         kvError = String(e).slice(0, 200);
-        console.error("registry write failed", p.iso, kvError);
+        console.error(JSON.stringify({ msg: "registry write failed", iso: p.iso, error: kvError }));
       }
     }
   }
@@ -507,7 +507,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       );
     } catch (e) {
       lastPollWriteFailed = true;
-      console.error("lastpoll store failed", String(e).slice(0, 200));
+      console.error(JSON.stringify({ msg: "lastpoll store failed", error: String(e).slice(0, 200) }));
     }
   }
   // Degraded covers every failure that must not masquerade as healthy:
@@ -532,9 +532,9 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       // (page created, no news yet): the warm simply has nothing to cache
       // yet. Warning here turns every empty-shell edit into a Workers
       // Observability issue, so only warn on real warm failures.
-      if (!r.ok && r.status !== 404) console.warn("warm failed", iso, r.status);
+      if (!r.ok && r.status !== 404) console.warn(JSON.stringify({ msg: "warm failed", iso, status: r.status }));
     } catch (e) {
-      console.error("warm failed", iso, String(e).slice(0, 200));
+      console.error(JSON.stringify({ msg: "warm failed", iso, error: String(e).slice(0, 200) }));
     }
   }
   return {
