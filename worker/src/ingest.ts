@@ -218,7 +218,9 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
     try {
       const r = await selfFetch(env, `${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });
       await r.text();
-      if (!r.ok) console.error("warm failed", iso, r.status);
+      // 404 is expected while today's page is still an empty shell
+      // (handler's designed not-found); keep it visible but not an error.
+      if (!r.ok) console.warn("warm failed", iso, r.status);
     } catch (e) {
       console.error("warm failed", iso, String(e).slice(0, 200));
     }
