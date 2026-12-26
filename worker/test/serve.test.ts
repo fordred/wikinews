@@ -47,9 +47,10 @@ function fakeCtx() {
   const ctx = {
     waitUntil() {},
     cache: {
-      purge: async (arg: { tags: string[] } | { urls: string[] }) => {
+      purge: async (arg: { tags: string[] } | { pathPrefixes: string[] }) => {
         calls.push(arg);
         if ("tags" in arg) purges.push([...arg.tags]);
+        return { success: true, errors: [] };
       },
     },
   };
@@ -157,6 +158,12 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /<meta name="description" content="News for /);
       assert.match(body, /<link rel="canonical" href="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
       assert.match(body, /<meta property="og:title" content="Wikipedia news — /);
+      assert.match(body, new RegExp(`<title>Wikipedia news — ${humanDate(yesterdayIso)}</title>`));
+      assert.match(body, /:root\{color-scheme:light dark\}/);
+      assert.match(body, /a:focus-visible\{outline:2px solid currentColor;outline-offset:2px\}/);
+      assert.match(body, /font:1rem\/1\.45/);
+      assert.match(body, /min-block-size:24px/);
+      assert.ok(!body.includes("aria-disabled="));
       assert.match(body, /<meta property="og:description" content="News for /);
       assert.match(res.headers.get("etag") ?? "", /^"\d+-\d{4}-\d{2}-\d{2}-r[0-9a-f]+"$/);
       // Derived render version: the SW cache name and the day-page ETag
@@ -307,7 +314,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         const prevIso = isoForDate(new Date(dateFromIso(iso).getTime() - 86_400_000));
         assert.match(body, new RegExp(`<h1 class="dt">${humanDate(iso)}</h1>`), iso);
         assert.match(body, new RegExp(`<a href="/${slugForIso(prevIso)}">← Yesterday</a>`), iso);
-        assert.match(body, /<span aria-disabled="true">Tomorrow →<\/span>/);
+        assert.match(body, /<span class="dis">Tomorrow →<\/span>/);
         assert.match(body, /<p>No news for this date\.<\/p>/);
         assert.doesNotMatch(body, /<h1>Not found<\/h1>/);
       }
@@ -349,7 +356,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(res.status, 200);
       const body = await res.text();
       assert.match(body, new RegExp(`<h1 class="dt">${humanDate(yesterdayIso)}</h1>`));
-      assert.match(body, /<span aria-disabled="true">Tomorrow →<\/span>/);
+      assert.match(body, /<span class="dis">Tomorrow →<\/span>/);
     });
 
     await t.test("missing dated today renders normal shell page with no-news message (404)", async () => {
@@ -363,7 +370,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const body = await res.text();
       assert.match(body, new RegExp(`<h1 class="dt">${humanDate(todayIso)}</h1>`));
       assert.match(body, new RegExp(`<a href="/${slugForIso(yesterdayIso)}">← Yesterday</a>`));
-      assert.match(body, /<span aria-disabled="true">Tomorrow →<\/span>/);
+      assert.match(body, /<span class="dis">Tomorrow →<\/span>/);
       assert.match(body, /<p>No news for this date\.<\/p>/);
       assert.doesNotMatch(body, /<h1>Not found<\/h1>/);
       assert.match(body, /<meta name="wikinews-revid" content="0">/);
@@ -451,7 +458,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         authedEnv, ctx,
       );
       assert.equal(byUrl.status, 200);
-      assert.deepEqual(calls[calls.length - 1], { urls: [`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`] });
+      assert.deepEqual(calls[calls.length - 1], { pathPrefixes: [`/${slugForIso(yesterdayIso)}`] });
 
       const noToken = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
@@ -513,6 +520,28 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         authedEnv, failCtx,
       );
       assert.equal(res.status, 502);
+    });
+
+    await t.test("admin purge reports 502 when cache purge resolves success:false", async () => {
+      resetStub();
+      const authedEnv = { KV: new FakeKV(), ADMIN_TOKEN: "test-token" } as never;
+      // Workers Cache purge() resolves with success:false (does not throw)
+      // when the purge is rejected, e.g. rate-limited. That must surface
+      // as 502, for both tag and URL purges — never as a reported success.
+      const rejectCtx = {
+        waitUntil() {},
+        cache: { purge: async () => ({ success: false, errors: [{ code: 10000, message: "rate limited" }] }) },
+      } as never;
+      for (const body of [{ tags: ["wikinews"] }, { urls: [`/${slugForIso(yesterdayIso)}`] }]) {
+        const res = await worker.fetch(
+          new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
+            method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+          authedEnv, rejectCtx,
+        );
+        assert.equal(res.status, 502, JSON.stringify(body));
+      }
     });
 
     await t.test("pollinator dedupes via registry and purges only changes", async () => {
@@ -689,6 +718,26 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
 
       const r3 = await pollInvalidator({ KV: kv } as never, ctx);
       assert.equal(r3.changed, 0);
+    });
+
+    await t.test("pollinator does not advance registry when purge resolves success:false", async () => {
+      resetStub();
+      pages = { [yesterdayTitle]: { revid: 200, content: wt("retry2") } };
+      const kv = new FakeKV();
+      kv.map.set(`rev:${yesterdayIso}`, "199");
+      const rejectCtx = {
+        waitUntil() {},
+        cache: { purge: async () => ({ success: false, errors: [{ code: 10000, message: "rate limited" }] }) },
+      } as never;
+      const r1 = await pollInvalidator({ KV: kv } as never, rejectCtx);
+      assert.equal(r1.changed, 0);
+      assert.equal(r1.purgedTags, 0);
+      assert.equal(kv.map.get(`rev:${yesterdayIso}`), "199");
+
+      const { ctx } = fakeCtx();
+      const r2 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r2.changed, 1);
+      assert.equal(kv.map.get(`rev:${yesterdayIso}`), "200");
     });
 
     await t.test("failed purge does not advance the revid registry; next poll retries", async () => {
@@ -907,7 +956,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
           let pending: Promise<unknown> | undefined;
           const capCtx = {
             waitUntil(p: Promise<unknown>) { pending = p; },
-            cache: { purge: async () => {} },
+            cache: { purge: async () => ({ success: true, errors: [] }) },
           } as never;
           await worker.scheduled({ cron: "* * * * *" } as never, { KV: kv } as never, capCtx);
           await pending;

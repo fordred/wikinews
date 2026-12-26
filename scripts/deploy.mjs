@@ -10,7 +10,7 @@
 // across uploads (set them once via API/Wrangler; see PLAN.md); the
 // post-upload verification below asserts the cron schedule survived.
 //
-// Upload metadata (bindings, cache, placement, compatibility date) is
+// Upload metadata (bindings, cache options, compatibility date) is
 // DERIVED from worker/wrangler.jsonc — never hand-mirror it here, or a
 // binding added in wrangler.jsonc silently vanishes from production
 // deploys. Binding types this generator does not map are rejected
@@ -42,7 +42,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -87,13 +87,16 @@ const cacheOptions = config.cache
   : { enabled: true, cross_version_cache: true };
 const observabilitySettings = config.observability ?? {
   enabled: true,
+  redact_query_string: true,
   issues: { enabled: true },
-  traces: { enabled: true, head_sampling_rate: 1 },
+  logs: { enabled: true, head_sampling_rate: 1 },
+  traces: { enabled: true, head_sampling_rate: 0.1 },
 };
 
 // Bundle with the locally pinned esbuild (worker/package.json devDep) —
 // never `npx -y` (fetches latest arbitrary code with deploy secrets in env).
 let code = "";
+let sourceMap = null;
 let renderVersion = null;
 if (!rollbackId) {
   const esbuildBin = join(workerDir, "node_modules", ".bin", "esbuild");
@@ -104,11 +107,27 @@ if (!rollbackId) {
   try {
     execFileSync(
       esbuildBin,
-      ["src/index.ts", "--bundle", "--format=esm", "--target=es2022", `--outfile=${join(tmpDir, "bundle.mjs")}`],
+      // Linked source map: worker.mjs ends with a sourceMappingURL comment
+      // and worker.mjs.map sits beside it. The map is uploaded as a second
+      // multipart part below (the same shape Wrangler sends from 4.150),
+      // so Workers Issues/log stack traces resolve to TS lines. Without
+      // this the custom API upload silently deployed unmapped bundles.
+      ["src/index.ts", "--bundle", "--format=esm", "--target=es2022", "--sourcemap", `--outfile=${join(tmpDir, "worker.mjs")}`],
       { cwd: workerDir, stdio: "inherit" },
     );
-    const bundlePath = join(tmpDir, "bundle.mjs");
+    const bundlePath = join(tmpDir, "worker.mjs");
     code = readFileSync(bundlePath, "utf8");
+    const rawMap = JSON.parse(readFileSync(join(tmpDir, "worker.mjs.map"), "utf8"));
+    // Normalize like Wrangler: map.file is the deployed module name, and
+    // sources are rewritten relative to worker/ (esbuild emits paths
+    // relative to the temp outfile dir, which would leak this machine's
+    // temp path into every stack trace).
+    rawMap.file = "worker.mjs";
+    rawMap.sources = rawMap.sources.map((s) => {
+      const rel = relative(workerDir, resolve(tmpDir, s));
+      return rel.startsWith("..") ? s : rel.split("\\").join("/");
+    });
+    sourceMap = JSON.stringify(rawMap);
     // The hex version is computed at runtime (FNV over sources), so it does
     // not exist as a literal in the bundle. Import a throwaway copy with an
     // appended export of SW_CACHE (the deployed `code` is untouched — and
@@ -172,6 +191,7 @@ if (dryRun) {
   console.log(JSON.stringify({
     dryRun: true,
     bundleBytes: code.length,
+    ...(sourceMap ? { sourceMapBytes: sourceMap.length } : {}),
     gitSha,
     gitSubject,
     dirty,
@@ -348,6 +368,9 @@ const needsPurge = forcePurge || !liveRenderVersion || !renderVersion || liveRen
 const form = new FormData();
 form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
 form.append("worker.mjs", new Blob([code], { type: "application/javascript+module" }), "worker.mjs");
+if (sourceMap) {
+  form.append("worker.mjs.map", new Blob([sourceMap], { type: "application/source-map" }), "worker.mjs.map");
+}
 
 const resp = await fetch(
   `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/wikinews`,

@@ -4,7 +4,8 @@ import { START_ISO, dateFromIso, humanDate, isoForDate, slugForIso } from "./dat
 
 export const NAV_CSS =
   "nav{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px;margin:0 0 14px}" +
-  "nav .dt{font-weight:600;text-align:center}nav .next{text-align:right}nav [aria-disabled]{opacity:.45}" +
+  "nav .dt{font-weight:600;text-align:center}nav .next{text-align:right}nav .dis{opacity:.45}" +
+  "nav a{display:inline-flex;align-items:center;min-block-size:24px}" +
   "nav h1{font-size:1em;margin:0}";
 
 /** Tomorrow is disabled while its page does not exist yet (next > current);
@@ -16,10 +17,10 @@ export function navHtml(iso: string, currentIso: string): string {
   const prevHtml =
     prev >= START_ISO
       ? `<a href="/${slugForIso(prev)}">← Yesterday</a>`
-      : `<span aria-disabled="true">← Yesterday</span>`;
+      : `<span class="dis">← Yesterday</span>`;
   const nextHtml =
     next <= currentIso
       ? `<a href="/${slugForIso(next)}">Tomorrow →</a>`
-      : `<span aria-disabled="true">Tomorrow →</span>`;
+      : `<span class="dis">Tomorrow →</span>`;
   return `<nav><span>${prevHtml}</span><h1 class="dt">${humanDate(iso)}</h1><span class="next">${nextHtml}</span></nav>`;
 }

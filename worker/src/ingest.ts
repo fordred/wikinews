@@ -8,7 +8,7 @@
 
 import { filterDayChanges, isDeleteEvent, type RcEvent } from "./render.js";
 import { isoForDate, isoFromTitle, slugForIso, titleForDate } from "./dates.js";
-import { SITE_ORIGIN, type Env } from "./env.js";
+import { SITE_ORIGIN } from "./env.js";
 
 const API = "https://en.wikipedia.org/w/api.php";
 const UA = "wikinews-worker/2.0 (https://github.com/fordred/wikinews; ford.red@gmail.com)";
@@ -263,20 +263,24 @@ function chunks<T>(items: T[], size: number): T[][] {
   return out;
 }
 
-type CacheCtx = ExecutionContext & {
-  cache?: { purge: (o: { tags: string[] }) => Promise<unknown> };
-};
-
 /** Returns true only when the purge actually ran. Callers must not advance
  * the revid registry on false (the poller retries on the next tick). */
 export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<boolean> {
-  const cache = (ctx as CacheCtx).cache;
+  const cache = ctx.cache;
   if (!cache?.purge) {
     console.error("cache purge unavailable (no ctx.cache.purge)", tags);
     return false;
   }
   try {
-    await cache.purge({ tags });
+    const result = await cache.purge({ tags });
+    // purge() resolves (does not throw) with success:false when the purge
+    // request is rejected, e.g. rate-limited at Free-tier purge limits.
+    // Treating resolution as success would advance the registry past
+    // entries that were never evicted, with no retry next poll.
+    if (!result.success) {
+      console.error("cache purge rejected", tags, JSON.stringify(result.errors).slice(0, 200));
+      return false;
+    }
     return true;
   } catch (e) {
     console.error("cache purge failed", tags, String(e).slice(0, 200));
@@ -297,7 +301,8 @@ function selfFetch(env: Env, url: string, init?: RequestInit): Promise<Response>
  * it as degradation instead of mistaking an unreadable registry for
  * "no entry" (which would look like a fresh change every poll). */
 async function getRegistryRev(env: Env, iso: string): Promise<number | null> {
-  const v = await env.KV.get(`rev:${iso}`);
+  // cacheTtl floor (30s): see the conditional fast path in index.ts.
+  const v = await env.KV.get(`rev:${iso}`, { cacheTtl: 30 });
   return v ? Number(v) : null;
 }
 

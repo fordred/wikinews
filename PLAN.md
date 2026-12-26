@@ -218,12 +218,15 @@ Preferred: `ADMIN_TOKEN=... node scripts/deploy.mjs` — bundles with the
 pinned local esbuild (`npm ci` in `worker/` first; never `npx -y`) into a
 private temp dir, refuses a dirty tree unless `--allow-dirty`, uploads via
 API with `workers/commit_sha` + `workers/message` annotations (git SHA +
-subject). It records the previous version id, re-applies observability
+subject). The linked esbuild source map is uploaded as the `worker.mjs.map`
+multipart part (same shape Wrangler sends; sources normalized relative to
+`worker/`), so Workers Issues/log stack traces resolve to TS lines.
+It records the previous version id, re-applies observability
 script-settings (non-fatally), and purges the `wikinews` edge tag via
 `/__admin/purge` **unless** the live `/sw.js` render version already
 matches the new bundle (`--force-purge` overrides); purge failure retries
 once then exits nonzero (`--allow-stale` to accept). Upload metadata
-(bindings, cache options, placement, compatibility date) is derived
+(bindings, cache options, compatibility date) is derived
 from `wrangler.jsonc` at deploy time — unmapped binding keys fail the
 deploy loudly instead of being dropped. After purge it verifies the
 live deployment (polls `/sw.js` for the new render version, checks

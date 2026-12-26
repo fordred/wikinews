@@ -4,10 +4,10 @@
  * which must target the host actually being purged. */
 export const SITE_ORIGIN = "https://wikinews.ford-red.workers.dev";
 
-export interface Env {
-  KV: KVNamespace;
-  ADMIN_TOKEN?: string;
-  /** Service binding to this script; the only way for a Worker to invoke
-   * itself on its workers.dev subdomain (same-zone fetch() never arrives). */
-  SELF?: Fetcher;
-}
+/** Binding types live in the generated global `Env` (worker-configuration.d.ts,
+ * from `wrangler types --include-runtime=false`): regenerate after changing
+ * wrangler.jsonc — CI fails on drift via `--check`. ADMIN_TOKEN is declared
+ * required there (secrets.required); adminAuth still treats a missing or
+ * empty token as disabled (404) at runtime. SELF is the service binding to
+ * this script, the only way for a Worker to invoke itself on its workers.dev
+ * subdomain (same-zone fetch() never arrives). */

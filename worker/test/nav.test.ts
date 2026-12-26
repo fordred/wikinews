@@ -15,12 +15,12 @@ test("current page: tomorrow disabled (no such page yet)", () => {
   assert.match(nav, /<a href="\/261224">← Yesterday<\/a>/);
   assert.match(nav, /<h1 class="dt">25 December 2026<\/h1>/);
   assert.ok(!nav.includes('href="/261226"'));
-  assert.match(nav, /<span aria-disabled="true">Tomorrow →<\/span>/);
+  assert.match(nav, /<span class="dis">Tomorrow →<\/span>/);
 });
 
 test("first archive day: yesterday disabled", () => {
   const nav = navHtml("2002-01-01", "2026-12-25");
   assert.ok(!nav.includes('href="/011231"'));
-  assert.match(nav, /<span aria-disabled="true">← Yesterday<\/span>/);
+  assert.match(nav, /<span class="dis">← Yesterday<\/span>/);
   assert.match(nav, /<a href="\/020102">Tomorrow →<\/a>/);
 });

@@ -4,24 +4,27 @@
   "main": "src/index.ts",
   "preview_urls": false,
   "compatibility_date": "2026-12-25",
+  "upload_source_maps": true,
   "cache": {
     "enabled": true,
     "cross_version_cache": true
-  },
-  "placement": {
-    "mode": "smart"
   },
   "secrets": {
     "required": ["ADMIN_TOKEN"]
   },
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
     "issues": {
       "enabled": true
     },
-    "traces": {
+    "logs": {
       "enabled": true,
       "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
     }
   },
   "triggers": {

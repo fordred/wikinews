@@ -17,7 +17,7 @@ import {
 import {
   MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, slugForIso, titleForDate, titleForIso,
 } from "./dates.js";
-import { SITE_ORIGIN, type Env } from "./env.js";
+import { SITE_ORIGIN } from "./env.js";
 
 const SECURITY_HEADERS: Record<string, string> = {
   // script-src hash = sha256 of the SW_REGISTER inline script body below;
@@ -39,9 +39,11 @@ function sec(headers: Record<string, string>): Record<string, string> {
 }
 
 const CSS =
-  "body{font:16px/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}" +
+  ":root{color-scheme:light dark}" +
+  "body{font:1rem/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}" +
   "h2{font-size:1em;margin:1em 0 .3em}ul{margin:.2em 0;padding-left:1.4em}li{margin:.3em 0}" +
   "a{color:#0645ad}footer{margin-top:2em;font-size:.85em;opacity:.75}" +
+  "a:focus-visible{outline:2px solid currentColor;outline-offset:2px}" +
   "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}a{color:#8ab4ff}}";
 
 // Trusted Types (require-trusted-types-for 'script') makes register() a
@@ -63,7 +65,7 @@ function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: stri
     `<meta property="og:type" content="website">` +
     `<meta property="og:title" content="Wikipedia news — ${humanDate(iso)}">` +
     `<meta property="og:description" content="${desc}">` +
-    `<title>Wikipedia news — ${iso}</title><style>${CSS}${NAV_CSS}</style></head>` +
+    `<title>Wikipedia news — ${humanDate(iso)}</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body>${navHtml(iso, currentIso)}<main>${bodyHtml}</main>` +
     `<footer>${updated}Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
     `<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></footer>` +
@@ -91,7 +93,7 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string, orig
 const NOT_FOUND =
   `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
   `<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="No Wikipedia news page exists for that date."><title>Not found</title>` +
-  `<style>body{font:16px/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}` +
+  `<style>:root{color-scheme:light dark}body{font:1rem/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}` +
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
   `<body><main><h1>Not found</h1><p>No news for that date.</p></main>${SW_REGISTER}</body></html>`;
 
@@ -385,13 +387,20 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   let purgeFailed = false;
   if (tags.length && !(await purgeTags(ctx, tags))) purgeFailed = true;
   if (urls.length) {
-    const urlCache = (ctx as ExecutionContext & { cache?: { purge: (o: { urls: string[] }) => Promise<unknown> } }).cache;
-    if (!urlCache?.purge) {
+    const cache = ctx.cache;
+    if (!cache?.purge) {
       console.error("admin purge by URL unavailable (no ctx.cache.purge)", urls);
       purgeFailed = true;
     } else {
       try {
-        await urlCache.purge({ urls });
+        // Workers Cache purge has no per-URL mode: pathPrefixes is the
+        // supported equivalent (paths, not full URLs). Prefix matching
+        // also covers a day slug's .html variant — a harmless over-purge.
+        const result = await cache.purge({ pathPrefixes: urls.map((u) => new URL(u).pathname) });
+        if (!result.success) {
+          console.error("admin purge by URL rejected", JSON.stringify(result.errors).slice(0, 200));
+          purgeFailed = true;
+        }
       } catch (e) {
         console.error("admin purge by URL failed", String(e).slice(0, 200));
         purgeFailed = true;
@@ -480,7 +489,7 @@ function handleRobots(request: Request, origin: string): Response {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
   }
-  const body = `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`;
+  const body = `User-agent: *\nAllow: /\nDisallow: /__admin/\nSitemap: ${origin}/sitemap.xml\n`;
   const etag = `"robots-${fnv1a(body)}"`;
   const headers = sec({
     "content-type": "text/plain; charset=utf-8",
@@ -649,7 +658,10 @@ export default {
           let regRevid: number | null = null;
           if (clientRevid !== null) {
             try {
-              regRevid = Number((await env.KV.get(`rev:${iso}`)) ?? "") || null;
+              // cacheTtl floor (30s): bounds how long this PoP can serve a
+              // stale registry revid (and false-304 against it) after the
+              // poller writes a new one. Default would be 60s.
+              regRevid = Number((await env.KV.get(`rev:${iso}`, { cacheTtl: 30 })) ?? "") || null;
             } catch { /* registry read best-effort; upstream check below */ }
           }
           if (conditional && regRevid !== null && clientRevid === regRevid) {
@@ -742,11 +754,11 @@ export default {
     return noNewsResponse(missIso, todayIso, SITE_ORIGIN, request.method, request.headers.get("if-none-match"));
   },
 
-  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       pollInvalidator(env, ctx)
         .then((r) => { if (r.changed > 0 || r.degraded) console.log(JSON.stringify(r)); })
         .catch((e) => console.error("scheduled job failed", event.cron, String(e).slice(0, 500))),
     );
   },
-};
+} satisfies ExportedHandler<Env>;
