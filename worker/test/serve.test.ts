@@ -312,6 +312,30 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(r5.changed, 1);
       assert.equal(purges.length, 0);
       assert.ok(fetchUrls.some((u) => u.startsWith("POST https://wikinews.ford-red.workers.dev/__admin/purge")));
+
+      // With a SELF service binding, purge + warm go through it, never via
+      // same-zone global fetch() (which live never invokes the handler).
+      pages[yesterdayTitle] = { revid: 202, content: wt("y3") };
+      rcEvents = [{ title: yesterdayTitle, type: "edit", revid: 202, timestamp: "2026-01-01T00:00:00Z" }];
+      purges.length = 0;
+      fetchUrls = [];
+      const selfCalls: { url: string; method: string; auth: string | null }[] = [];
+      const SELF = {
+        fetch: async (input: string, init?: RequestInit) => {
+          selfCalls.push({
+            url: String(input),
+            method: init?.method ?? "GET",
+            auth: new Headers(init?.headers).get("authorization"),
+          });
+          return new Response("{}", { status: 200 });
+        },
+      };
+      const r6 = await pollInvalidator({ KV: kv, ADMIN_TOKEN: "test-token", SELF } as never, ctx);
+      assert.equal(r6.changed, 1);
+      assert.equal(purges.length, 0);
+      assert.ok(selfCalls.some((c) => c.url === "https://wikinews.ford-red.workers.dev/__admin/purge" && c.method === "POST" && c.auth === "Bearer test-token"));
+      assert.ok(selfCalls.some((c) => c.method === "GET" && c.url.includes(slugForIso(yesterdayIso))));
+      assert.ok(!fetchUrls.some((u) => u.includes("__admin/purge")));
     });
 
     await t.test("service worker route serves the SW script without upstream calls", async () => {

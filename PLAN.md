@@ -27,7 +27,7 @@ flowchart LR
     KV[(KV registry only<br/>rev:YYYY-MM-DD → revid)]
     WC --> W
     CRON --> KV
-    CRON -->|ctx.cache.purge| WC
+    CRON -->|SELF service binding<br/>POST /__admin/purge| W
   end
   subgraph WM["🏛️ Wikimedia API (en.wikipedia.org)"]
     API[revisions ids check · content on change]
@@ -81,13 +81,17 @@ timestamp (CC BY-SA). Nav at top: ← Yesterday, centered date,
 Cron (`* * * * *`, the only schedule): RecentChanges 10-min overlap
 window (namespace 100, day-page titles) + forced today/yesterday revid
 check. On revid change vs KV registry: write `rev:<iso>`, then
-purge via self-fetch to `/__admin/purge` (+ `current`/`archive`/
-`sitemap` tags as applicable) — direct scheduled-handler
-`ctx.cache.purge` was observed live **not** evicting other PoPs,
-while the fetch-context endpoint purge does — then warm-fetch the
-purged hot day pages so first visitors hit cache (spike-verified
-2026-12-25: tampered registry → poller purge+warm → next Sydney hit
-REVALIDATED with the new body).
+purge via the `SELF` service binding to `/__admin/purge`
+(+ `current`/`archive`/`sitemap` tags as applicable) — direct
+scheduled-handler `ctx.cache.purge` was observed live **not**
+evicting other PoPs, while the fetch-context endpoint purge does;
+the binding is required because a same-zone global `fetch()` to our
+own workers.dev URL never invokes the handler (edge 404; found
+2026-12-26 via Worker Issues `a156ba1c…` — external curl/node
+purges returned 200 in telemetry while every cron self-fetch
+404'd; the earlier spike passed via the direct-purge fallback in
+the local PoP) — then warm-fetch (also via `SELF`) the purged hot
+day pages so first visitors hit cache.
 No KV page storage, no sweep/seeding — archive is pull-on-demand back
 to 2002-01-01 (sporadic before 2003; missing dates 404 gracefully).
 

@@ -17,8 +17,9 @@
 // Wrangler's interactive OAuth login is NOT used: it expires on its own
 // schedule and broke deploys mid-session on 2026-12-26.
 // Account: CLOUDFLARE_ACCOUNT_ID env var, else the sole account on the token.
-// ADMIN_TOKEN env var is required (the secret_text binding for the
-// __admin endpoints; uploads without it would drop the existing secret).
+// ADMIN_TOKEN is required (the secret_text binding for the __admin
+// endpoints; uploads without it would drop the existing secret): from
+// ADMIN_TOKEN env, else Keychain item `wikinews-admin-token`.
 // Usage: ADMIN_TOKEN=... CLOUDFLARE_API_TOKEN=... node scripts/deploy.mjs [--dry-run]
 
 import { execFileSync } from "node:child_process";
@@ -53,15 +54,16 @@ const annotations = {
   "workers/message": `git ${gitSha.slice(0, 9)} ${gitSubject}`.slice(0, 1000),
 };
 
-function keychainToken() {
+function keychainValue(name) {
   try {
-    return execFileSync("security", ["find-generic-password", "-s", "wikinews-deploy-token", "-w"], { encoding: "utf8" }).trim() || null;
+    return execFileSync("security", ["find-generic-password", "-s", name, "-w"], { encoding: "utf8" }).trim() || null;
   } catch {
     return null;
   }
 }
+const keychainToken = () => keychainValue("wikinews-deploy-token");
 
-const adminToken = process.env.ADMIN_TOKEN ?? "";
+const adminToken = process.env.ADMIN_TOKEN || keychainValue("wikinews-admin-token") || "";
 if (!adminToken && !dryRun) {
   throw new Error("ADMIN_TOKEN env var required (secret_text binding for __admin endpoints)");
 }
@@ -74,6 +76,9 @@ const metadata = {
   bindings: [
     { type: "kv_namespace", name: "KV", namespace_id: kvId },
     { type: "secret_text", name: "ADMIN_TOKEN", text: adminToken },
+    // Cron self-calls (purge + warm) must use this binding: same-zone
+    // global fetch() to our own workers.dev URL never invokes the handler.
+    { type: "service", name: "SELF", service: "wikinews" },
   ],
   annotations,
 };

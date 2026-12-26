@@ -32,5 +32,11 @@
       "binding": "KV",
       "id": "5f54b4997f1c4e438ae02f9e2e32fbed"
     }
+  ],
+  "services": [
+    {
+      "binding": "SELF",
+      "service": "wikinews"
+    }
   ]
 }

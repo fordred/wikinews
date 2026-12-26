@@ -95,6 +95,14 @@ export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<
   }
 }
 
+/** Invoke our own fetch handler. A global fetch() to our own workers.dev URL
+ * from inside the Worker never reaches the handler (same-zone limitation:
+ * edge 404, no invocation), so route via the SELF service binding when
+ * present; fall back to global fetch where no binding exists (tests). */
+function selfFetch(env: Env, url: string, init?: RequestInit): Promise<Response> {
+  return env.SELF ? env.SELF.fetch(url, init) : fetch(url, init);
+}
+
 async function getRegistryRev(env: Env, iso: string): Promise<number | null> {
   try {
     const v = await env.KV.get(`rev:${iso}`);
@@ -163,12 +171,15 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   if (uniqueTags.length) {
     // ctx.cache.purge from the scheduled handler does not reliably evict
     // entries in other PoPs (observed live 2026-12-25), so purge via the
-    // admin endpoint in fetch context (self-fetch) when a token is set.
+    // admin endpoint in fetch context when a token is set. That call must
+    // go through the SELF service binding: a same-zone global fetch() to
+    // our workers.dev URL is edge-404'd and never invokes the handler
+    // (observed live 2026-12-26, Issues fingerprint a156ba1c).
     let purgedViaEndpoint = false;
     const token = env.ADMIN_TOKEN ?? "";
     if (token) {
       try {
-        const r = await fetch(`${SITE_ORIGIN}/__admin/purge`, {
+        const r = await selfFetch(env, `${SITE_ORIGIN}/__admin/purge`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "user-agent": UA },
           body: JSON.stringify({ tags: uniqueTags }),
@@ -205,8 +216,9 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   }
   for (const iso of warmIsos.slice(0, 2)) {
     try {
-      const r = await fetch(`${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });
+      const r = await selfFetch(env, `${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });
       await r.text();
+      if (!r.ok) console.error("warm failed", iso, r.status);
     } catch (e) {
       console.error("warm failed", iso, String(e).slice(0, 200));
     }
