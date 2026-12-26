@@ -98,7 +98,7 @@ async function apiJson(params: string): Promise<WikiResp> {
       });
       if ((resp.status === 429 || resp.status === 503) && attempt === 0) {
         // Wikimedia rate-limit / maxlag=5 shed: drain, brief pause, retry once.
-        await resp.text().catch(() => undefined);
+        await resp.body?.cancel().catch(() => undefined);
         await retryPause();
         continue;
       }

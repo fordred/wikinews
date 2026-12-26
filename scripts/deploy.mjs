@@ -183,6 +183,7 @@ const metadata = {
     ...Object.entries(config.vars ?? {}).map(([name, text]) => ({ type: "plain_text", name, text: String(text) })),
     { type: "secret_text", name: "ADMIN_TOKEN", text: adminToken },
     ...(config.services ?? []).map((s) => ({ type: "service", name: s.binding, service: s.service })),
+    ...(config.ratelimits ?? []).map((r) => ({ type: "ratelimit", name: r.name, namespace_id: String(r.namespace_id), simple: r.simple })),
   ],
   annotations,
 };

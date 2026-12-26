@@ -151,6 +151,18 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const scriptBody = body.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
       const scriptHash = createHash("sha256").update(scriptBody).digest("base64");
       assert.ok(csp.includes(`script-src 'sha256-${scriptHash}'`), "CSP script hash must equal sha256 of the inline SW registration body");
+      // The speculation-rules JSON varies per page; its sha256 must be
+      // injected into this response's script-src or Chrome blocks the
+      // rules (console error, no speculation). img-src data: lets the
+      // data-URI favicon load under default-src 'none'.
+      const specBody = body.match(/<script type="speculationrules">([\s\S]*?)<\/script>/)?.[1] ?? "";
+      assert.ok(specBody, "day page carries speculation rules");
+      const specHash = createHash("sha256").update(specBody).digest("base64");
+      assert.ok(csp.includes(`'sha256-${specHash}'`), "CSP must carry sha256 of this page's speculation-rules JSON");
+      assert.match(csp, /img-src data:/);
+      // connect-src 'self' lets Lighthouse's in-page robots.txt fetch run
+      // (otherwise the SEO robots-txt audit fails on a valid file).
+      assert.match(csp, /connect-src 'self'/);
       assert.doesNotMatch(csp, /style-src 'unsafe-inline'/);
       // Style hashes must equal sha256 of each inline <style> body: day and
       // archive pages share CSS+NAV_CSS, NOT_FOUND has its own subset. A
@@ -177,6 +189,13 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /<meta property="og:title" content="Wikipedia news — /);
       assert.match(body, /<meta property="og:url" content="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
       assert.match(body, /<meta name="color-scheme" content="light dark">/);
+      assert.match(body, /<meta name="theme-color" media="\(prefers-color-scheme:light\)" content="#ffffff">/);
+      assert.match(body, /<meta name="theme-color" media="\(prefers-color-scheme:dark\)" content="#111111">/);
+      assert.match(body, /@media\(prefers-reduced-motion:no-preference\)\{@view-transition\{navigation:auto\}\}/);
+      // Disabled nav placeholder text: opacity .45 computed to 3.4:1/4.0:1
+      // contrast (light/dark); .6 clears WCAG AA 4.5:1 in both schemes.
+      assert.match(body, /\.dis\{opacity:\.6\}/);
+      assert.match(body, /<a href="\/archive">Archive<\/a>/);
       assert.match(body, /<link rel="icon" href="data:image\/svg\+xml,/);
       assert.match(body, new RegExp(`<title>Wikipedia news — ${humanDate(yesterdayIso)}</title>`));
       assert.match(body, /:root\{color-scheme:light dark\}/);
@@ -193,6 +212,58 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const version = (await swRes.text()).match(/wikinews-v([0-9a-f]+)/)?.[1];
       assert.ok(version);
       assert.equal(res.headers.get("etag"), `"200-${todayIso}-r${version}"`);
+    });
+
+    await t.test("speculation rules prefetch nav targets and prerender only pre-today targets", async () => {
+      resetStub();
+      pages = { [yesterdayTitle]: { revid: 200, content: wt("spec") } };
+      const { ctx } = fakeCtx();
+      const parseRules = (html: string) =>
+        JSON.parse(html.match(/<script type="speculationrules">([\s\S]*?)<\/script>/)?.[1] ?? "{}");
+      const res = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`), env(), ctx,
+      );
+      assert.equal(res.status, 200);
+      const rules = parseRules(await res.text());
+      const prevIso = isoForDate(new Date(dateFromIso(yesterdayIso).getTime() - 86_400_000));
+      assert.deepEqual(rules.prefetch[0].urls, [`/${slugForIso(prevIso)}`, `/${slugForIso(todayIso)}`]);
+      // Today's page is never prerendered (stale-snapshot freshness risk);
+      // it is only prefetched.
+      assert.deepEqual(rules.prerender[0].urls, [`/${slugForIso(prevIso)}`]);
+      assert.equal(rules.prefetch[0].eagerness, "moderate");
+      assert.equal(rules.prerender[0].eagerness, "moderate");
+      assert.ok(!JSON.stringify(rules).includes("wikipedia.org"), "external story links are never speculated");
+
+      pages = { [todayTitle]: { revid: 201, content: wt("spec2") } };
+      const homeRes = await worker.fetch(new Request("https://wikinews.ford-red.workers.dev/"), env(), ctx);
+      const homeRules = parseRules(await homeRes.text());
+      assert.deepEqual(homeRules.prefetch[0].urls, [`/${slugForIso(yesterdayIso)}`]);
+      assert.deepEqual(homeRules.prerender[0].urls, [`/${slugForIso(yesterdayIso)}`]);
+    });
+
+    await t.test("admin routes are rate-limited by client IP before auth", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const keys: string[] = [];
+      const makeEnv = (success: boolean) => ({
+        KV: new FakeKV(),
+        ADMIN_TOKEN: "secret",
+        ADMIN_LIMITER: {
+          limit: async ({ key }: { key: string }) => {
+            keys.push(key);
+            return { success };
+          },
+        },
+      }) as never;
+      const req = () => new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+        headers: { authorization: "Bearer secret", "cf-connecting-ip": "203.0.113.9" },
+      });
+      const limited = await worker.fetch(req(), makeEnv(false), ctx);
+      assert.equal(limited.status, 429);
+      assert.equal(limited.headers.get("retry-after"), "60");
+      assert.deepEqual(keys, ["203.0.113.9"]);
+      const allowed = await worker.fetch(req(), makeEnv(true), ctx);
+      assert.equal(allowed.status, 200);
     });
 
     await t.test("query strings canonical-redirect without upstream calls", async () => {

@@ -27,7 +27,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   // register /sw.js (script-src is the fallback for workers, so
   // 'unsafe-inline' alone blocked registration).
   "content-security-policy":
-    "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; style-src 'sha256-kEMeovc0BSMqK6OFJAerVphIMadFaEbxSix7CUaPUTo=' 'sha256-bdKu6YYHYNOaRYxWcwqXxAb5NluByZxSmWKUMCex3bA='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
+    "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; img-src data:; connect-src 'self'; style-src 'sha256-WnLv7NOJj8o1PiqU2xpOOI5dzmlWshndQQec3tURSjA=' 'sha256-bdKu6YYHYNOaRYxWcwqXxAb5NluByZxSmWKUMCex3bA='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
   "permissions-policy": "accelerometer=(), browsing-topics=(), camera=(), clipboard-read=(), clipboard-write=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=(), xr-spatial-tracking=()",
@@ -43,6 +43,7 @@ function sec(headers: Record<string, string>): Record<string, string> {
 
 const CSS =
   ":root{color-scheme:light dark}" +
+  "@media(prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}" +
   "body{font:1rem/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}" +
   "h2{font-size:1em;margin:1em 0 .3em}ul{margin:.2em 0;padding-left:1.4em}li{margin:.3em 0}" +
   "a{color:#0645ad}footer{margin-top:2em;font-size:.85em;opacity:.75}" +
@@ -51,6 +52,57 @@ const CSS =
 
 const FAVICON =
   `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111'/%3E%3Ctext x='16' y='23' font-family='system-ui,sans-serif' font-size='19' font-weight='700' fill='%23eee' text-anchor='middle'%3EW%3C/text%3E%3C/svg%3E">`;
+
+// Browser-chrome tint matching the light/dark page backgrounds in CSS.
+const THEME_COLORS =
+  `<meta name="theme-color" media="(prefers-color-scheme:light)" content="#ffffff">` +
+  `<meta name="theme-color" media="(prefers-color-scheme:dark)" content="#111111">`;
+
+/** Speculation rules for the two nav targets (the only interactions most
+ * visits make): prefetch both at `moderate` eagerness, prerender only
+ * targets strictly before the current day. Prerendering today/`/` is
+ * excluded on purpose — a prerendered snapshot can sit for minutes and
+ * would show news older than the 1-minute poller's freshness guarantee,
+ * bypassing the SW's network-first navigation path. List rules (not
+ * document rules) so external story links are never speculated. */
+function speculationJson(iso: string, currentIso: string): string {
+  const prev = isoMinusDays(iso, 1);
+  const next = isoMinusDays(iso, -1);
+  const targets = [
+    ...(prev >= START_ISO ? [prev] : []),
+    ...(next <= currentIso ? [next] : []),
+  ];
+  if (!targets.length) return "";
+  const prefetch = targets.map((t) => `/${slugForIso(t)}`);
+  const prerender = targets.filter((t) => t < currentIso).map((t) => `/${slugForIso(t)}`);
+  const rules: Record<string, unknown> = {};
+  if (prerender.length) rules.prerender = [{ source: "list", urls: prerender, eagerness: "moderate" }];
+  rules.prefetch = [{ source: "list", urls: prefetch, eagerness: "moderate" }];
+  return JSON.stringify(rules);
+}
+
+function speculationRules(iso: string, currentIso: string): string {
+  const json = speculationJson(iso, currentIso);
+  return json ? `<script type="speculationrules">${json}</script>` : "";
+}
+
+/** Add this page's speculation-rules JSON hash to its CSP `script-src`:
+ * Chrome subjects the JSON script element to script-src, and the JSON
+ * varies per page (dates), so no static header can cover it. Applied to
+ * every day-page response carrying the script — 200s, HEADs and 304
+ * revalidations alike, so a bfcache/HTTP-cache update of stored headers
+ * never strips the hash the cached body needs. */
+async function withSpeculationCsp(headers: Record<string, string>, iso: string, currentIso: string): Promise<void> {
+  const json = speculationJson(iso, currentIso);
+  if (!json) return;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
+  let bin = "";
+  for (const b of new Uint8Array(digest)) bin += String.fromCharCode(b);
+  headers["content-security-policy"] = headers["content-security-policy"].replace(
+    /(script-src 'sha256-[^']+')/,
+    `$1 'sha256-${btoa(bin)}'`,
+  );
+}
 
 // Trusted Types (require-trusted-types-for 'script') makes register() a
 // TrustedScriptURL sink, so the URL goes through a 'default' policy that
@@ -69,6 +121,7 @@ function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: stri
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="color-scheme" content="light dark">` +
+    `${THEME_COLORS}` +
     `<meta name="wikinews-revid" content="${revid}">` +
     `<meta name="description" content="${desc}">` +
     `<link rel="canonical" href="${origin}/${slugForIso(iso)}">` +
@@ -78,10 +131,10 @@ function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: stri
     `<meta property="og:title" content="Wikipedia news — ${humanDate(iso)}">` +
     `<meta property="og:description" content="${desc}">` +
     `<meta name="twitter:card" content="summary">` +
-    `<title>Wikipedia news — ${humanDate(iso)}</title><style>${CSS}${NAV_CSS}</style></head>` +
+    `<title>Wikipedia news — ${humanDate(iso)}</title><style>${CSS}${NAV_CSS}</style>${speculationRules(iso, currentIso)}</head>` +
     `<body>${navHtml(iso, currentIso)}<main>${bodyHtml}</main>` +
     `<footer>${updated}Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
-    `<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></footer>` +
+    `<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a> · <a href="/archive">Archive</a></footer>` +
     `${SW_REGISTER}</body></html>`
   );
 }
@@ -92,6 +145,7 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string, orig
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="color-scheme" content="light dark">` +
+    `${THEME_COLORS}` +
     `<meta name="description" content="${desc}">` +
     `<link rel="canonical" href="${origin}${path}">` +
     `${FAVICON}` +
@@ -109,7 +163,7 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string, orig
 
 const NOT_FOUND =
   `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
-  `<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">${FAVICON}<meta name="description" content="No Wikipedia news page exists for that date."><title>Not found</title>` +
+  `<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">${THEME_COLORS}${FAVICON}<meta name="description" content="No Wikipedia news page exists for that date."><title>Not found</title>` +
   `<style>:root{color-scheme:light dark}body{font:1rem/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}` +
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
   `<body><main><h1>Not found</h1><p>No news for that date.</p></main>${SW_REGISTER}</body></html>`;
@@ -168,7 +222,7 @@ self.addEventListener("fetch", (e) => {
 `;
 
 const RENDER_VERSION = fnv1a(
-  CSS + NAV_CSS + FAVICON + SW_REGISTER + SW_LOGIC + RENDER_SOURCE +
+  CSS + NAV_CSS + FAVICON + THEME_COLORS + speculationRules.toString() + speculationJson.toString() + SW_REGISTER + SW_LOGIC + RENDER_SOURCE +
   wrapPage.toString() + navHtml.toString() + humanDate.toString() + slugForIso.toString() +
   titleForIso.toString() + titleForDate.toString() + dateFromIso.toString() + isoForDate.toString() +
   MONTHS.join(",") + START_ISO,
@@ -346,6 +400,22 @@ async function readAdminJsonCapped(request: Request): Promise<unknown> {
     off += c.length;
   }
   return JSON.parse(new TextDecoder().decode(buf)) as unknown;
+}
+
+/** Per-client rate limit on the token-gated admin routes (binding:
+ * ADMIN_LIMITER, 100 req/60s per PoP). Keyed on the edge client IP;
+ * SELF-binding cron calls carry no IP and share the "unknown" key at
+ * ~1/min, far under the limit. Absent binding (unit tests) = no limit. */
+async function adminRateLimited(request: Request, env: Env): Promise<Response | null> {
+  const limiter = env.ADMIN_LIMITER;
+  if (!limiter) return null;
+  const key = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const { success } = await limiter.limit({ key });
+  if (success) return null;
+  return new Response("Too many requests", {
+    status: 429,
+    headers: sec({ "cache-control": "no-store", "retry-after": "60" }),
+  });
 }
 
 async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -581,7 +651,7 @@ async function handleSitemap(
 }
 
 /** No-news shell for a missing in-range day: normal day-page chrome, 404. */
-function noNewsResponse(iso: string, todayIso: string, origin: string, method: string, ifNoneMatch?: string | null): Response {
+async function noNewsResponse(iso: string, todayIso: string, origin: string, method: string, ifNoneMatch?: string | null): Promise<Response> {
   const placeholder = wrapPage(iso, 0, "<p>No news for this date.</p>", todayIso, undefined, origin);
   const etag = `"0-${iso}-${todayIso}-r${RENDER_VERSION}"`;
   const headers = sec({
@@ -591,6 +661,7 @@ function noNewsResponse(iso: string, todayIso: string, origin: string, method: s
     "cloudflare-cdn-cache-control": "public, max-age=60",
     "cache-tag": `wikinews,day-${iso}`,
   });
+  await withSpeculationCsp(headers, iso, todayIso);
   // "*" matches only existing representations; this 404 must not 304 on
   // it (a specific matching etag of the 404 shell still may).
   if ((ifNoneMatch ?? "").trim() !== "*" && ifNoneMatchMatches(ifNoneMatch ?? null, etag)) {
@@ -603,6 +674,10 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
+    if (url.pathname.startsWith("/__admin")) {
+      const limited = await adminRateLimited(request, env);
+      if (limited) return limited;
+    }
     if (url.pathname === "/__admin/purge") {
       return handleAdminPurge(request, env, ctx);
     }
@@ -700,7 +775,7 @@ export default {
     // Beyond tomorrow no day page can exist yet (every timezone is at most
     // tomorrow): render the no-news shell directly, skipping upstream.
     if ("iso" in route && route.iso > tomorrowIso) {
-      return noNewsResponse(route.iso, todayIso, SITE_ORIGIN, request.method, request.headers.get("if-none-match"));
+      return await noNewsResponse(route.iso, todayIso, SITE_ORIGIN, request.method, request.headers.get("if-none-match"));
     }
 
     const candidates: string[] = "iso" in route ? [route.iso] : [todayIso, yesterdayIso];
@@ -737,16 +812,15 @@ export default {
           if (conditional && regRevid !== null && clientRevid === regRevid) {
             const etag = dayEtag(regRevid, todayIso);
             if (ifNoneMatchMatches(inm, etag)) {
-              return new Response(null, {
-                status: 304,
-                headers: sec({
-                  "content-type": "text/html; charset=utf-8",
-                  etag,
-                  "cache-control": cacheControlFor(iso, todayIso),
-                  "cloudflare-cdn-cache-control": cdnCacheControlFor(iso, todayIso),
-                  "cache-tag": tags.join(","),
-                }),
+              const headers = sec({
+                "content-type": "text/html; charset=utf-8",
+                etag,
+                "cache-control": cacheControlFor(iso, todayIso),
+                "cloudflare-cdn-cache-control": cdnCacheControlFor(iso, todayIso),
+                "cache-tag": tags.join(","),
               });
+              await withSpeculationCsp(headers, iso, "home" in route && iso !== todayIso ? iso : todayIso);
+              return new Response(null, { status: 304, headers });
             }
           }
           const behindRegistry =
@@ -763,6 +837,7 @@ export default {
               "cloudflare-cdn-cache-control": cdnCacheControlFor(iso, todayIso),
               "cache-tag": tags.join(","),
             });
+            await withSpeculationCsp(headers, iso, "home" in route && iso !== todayIso ? iso : todayIso);
             if (conditional && ifNoneMatchMatches(inm, etag)) {
               return new Response(null, { status: 304, headers });
             }
@@ -783,6 +858,7 @@ export default {
         if (textLength(bodyHtml) < 40) continue; // day page created, no news yet
 
         const etag = dayEtag(content.revid, todayIso);
+        const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
         const headers = sec({
           "content-type": "text/html; charset=utf-8",
           etag,
@@ -790,10 +866,10 @@ export default {
           "cloudflare-cdn-cache-control": cdnCacheControlFor(iso, todayIso),
           "cache-tag": tags.join(","),
         });
+        await withSpeculationCsp(headers, iso, currentForNav);
         if (conditional && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
           return new Response(null, { status: 304, headers });
         }
-        const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
         const full = wrapPage(iso, content.revid, bodyHtml, currentForNav, content.timestamp, SITE_ORIGIN);
         return new Response(request.method === "HEAD" ? null : full, { headers });
       } catch (e) {
@@ -824,7 +900,7 @@ export default {
     // the short negative cache, so the day appears as soon as Wikipedia
     // publishes it and crawlers/SW keep treating it as missing.
     const missIso = "iso" in route ? route.iso : todayIso;
-    return noNewsResponse(missIso, todayIso, SITE_ORIGIN, request.method, request.headers.get("if-none-match"));
+    return await noNewsResponse(missIso, todayIso, SITE_ORIGIN, request.method, request.headers.get("if-none-match"));
   },
 
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {

@@ -79,7 +79,10 @@ flowchart LR
   `^[a-z0-9][a-z0-9-]{0,63}$`, days are real ISO dates, urls are
   same-origin relative paths; `tags`+`days` union; ≤100 tags/urls per
   call (400 beyond — callers chunk); request body streaming-capped at
-  512 KB (413 beyond). Body `{tags:[…]}`, `{days:[…]}`,
+  512 KB (413 beyond). All `/__admin/*` routes first pass the
+  `ADMIN_LIMITER` ratelimit binding (100 req/60 s per PoP per client IP,
+  429 + `Retry-After` beyond; SELF cron calls share the no-IP key at
+  ~1/min). Body `{tags:[…]}`, `{days:[…]}`,
   `{urls:[…]}`, or `{}` (= all `wikinews`-tagged entries). Token-gated
   by Worker secret `ADMIN_TOKEN` (`secret_text`); disabled (404) when
   unset. Use after template/CSS deploys.
@@ -88,13 +91,28 @@ flowchart LR
   on install (offline fallback), navigations are network-first,
   non-navigations SWR, runtime cache bounded to 16 entries. Registered
   from every page via a Trusted Types policy + CSP SHA-256 hash.
+- Speculation rules on day pages: `prefetch` (moderate eagerness) for both
+  enabled nav targets, `prerender` (moderate) only for targets before
+  today — today's page is never prerendered, because a prerendered
+  snapshot can sit for minutes and would bypass the SW network-first
+  path and the ~1-minute freshness guarantee. List rules only, so
+  external story links are never speculated. `script-src` blocks the
+  JSON element unless hashed, and the JSON varies per page, so each
+  day-page response (200/304/HEAD/no-news alike) gets its own
+  speculation JSON SHA-256 injected into its CSP header.
 - Hardening on all responses: CSP `default-src 'none'` (+ hashed inline
   script, `worker-src 'self'`, `style-src` (SHA-256 hashes of both inline style bodies), Trusted
   Types), `nosniff`, `Referrer-Policy: same-origin`,
   `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`,
   HSTS (with inert
-  `preload` token), COOP `same-origin`; content in `<main>`, page date
-  as `<h1>`.
+  `preload` token), COOP `same-origin`; `img-src data:` (data-URI
+  favicon) and `connect-src 'self'` (without it Lighthouse's in-page
+  robots.txt fetch is CSP-blocked and the SEO `robots-txt` audit fails
+  on a valid file — real crawlers fetch outside page CSP); content in `<main>`, page date
+  as `<h1>`. Cross-document view transitions are opted in under
+  `prefers-reduced-motion: no-preference` only, and `theme-color` metas
+  track the light/dark backgrounds. Disabled nav placeholders use
+  opacity 0.6 (0.45 computed to 3.4:1/4.0:1 contrast, below AA).
 - Response: `Cache-Tag: wikinews,day-<iso>` (+ `current` on `/`),
   `ETag: "<revid>-<todayIso>-r<renderVersion>"` (todayIso included
   because nav state depends on the current UTC day), attribution footer
@@ -205,12 +223,24 @@ skip the packet cost. External links are constrained to http(s).
   `If-None-Match: *` no-304-on-missing fix, pinned canonical origin,
   dead `buildSitemap` removed (oracle moved to tests), watchdog
   rotating historical-day sample.
+- Interaction batch (2026-12-26): speculation rules (prefetch both nav
+  targets, prerender only pre-today; per-page CSP script-src hash
+  injected per response — Chrome blocks unhashed speculation JSON, and
+  the same Lighthouse pre-flight caught the data-URI favicon needing
+  `img-src data:`) + cross-document view transitions,
+  `theme-color` metas, disabled-nav contrast fix, footer Archive link,
+  `ADMIN_LIMITER` ratelimit binding on `/__admin/*` (deploy.mjs mapping
+  + CI parity + regenerated types), upstream retry drain via
+  `body.cancel()`, weekly `lighthouse-weekly` gate (>=90 all categories,
+  zero binary/numeric audit failures; home + yesterday, mobile).
 - CI: `worker-ci` (unit tests, typecheck src+tests, lint/SARIF, deploy
   dry-run + wrangler.jsonc parity, python watchdog tests + Bandit,
   wrangler-dev runtime smoke);
   hourly `freshness-watchdog` (revid drift today/yesterday + rotating
   historical sample + lastPoll liveness, heals
-  via admin purge; exit 1 when cron stale/degraded even after healing).
+  via admin purge; exit 1 when cron stale/degraded even after healing);
+  weekly `lighthouse-weekly` (lab CWV/scored-audit regression gate
+  against the live site — no client RUM, by design).
 
 ## Deploy notes
 

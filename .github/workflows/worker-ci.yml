@@ -69,6 +69,8 @@ jobs:
           assert bindings["KV"] == {"type": "kv_namespace", "name": "KV", "namespace_id": kv_cfg["id"]}, bindings.get("KV")
           assert bindings["SELF"] == {"type": "service", "name": "SELF", "service": "wikinews"}, bindings.get("SELF")
           assert bindings["ADMIN_TOKEN"]["type"] == "secret_text", bindings.get("ADMIN_TOKEN")
+          rl_cfg = config["ratelimits"][0]
+          assert bindings["ADMIN_LIMITER"] == {"type": "ratelimit", "name": rl_cfg["name"], "namespace_id": str(rl_cfg["namespace_id"]), "simple": rl_cfg["simple"]}, bindings.get("ADMIN_LIMITER")
           assert meta["cache_options"] == {"enabled": config["cache"]["enabled"], "cross_version_cache": config["cache"]["cross_version_cache"]}, meta["cache_options"]
           assert meta.get("placement") == config.get("placement"), meta.get("placement")
           assert meta["compatibility_date"] == config["compatibility_date"], meta.get("compatibility_date")

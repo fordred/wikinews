@@ -1,0 +1,86 @@
+name: lighthouse-weekly
+
+# Lab-side Core Web Vitals / scored-audit regression gate against the live
+# site. No RUM on the pages themselves (single-file, CSP default-src 'none'
+# design); this scheduled run is the regression signal. Targets the home
+# page and yesterday's slide (a completed day that renders real news), in
+# mobile emulation. Fails below 90 in any scored category or on any
+# binary/numeric audit scoring 0 (errors-in-console included — it is what
+# would catch a CSP-blocked inline script/style in a real browser).
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lighthouse-weekly
+  cancel-in-progress: false
+
+jobs:
+  lighthouse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Run Lighthouse (home + yesterday, mobile)
+        run: |
+          mkdir -p /tmp/lh
+          if command -v google-chrome >/dev/null 2>&1; then
+            export CHROME_PATH="$(command -v google-chrome)"
+          elif command -v chromium >/dev/null 2>&1; then
+            export CHROME_PATH="$(command -v chromium)"
+          fi
+          YESTERDAY=$(date -u -d yesterday +%y%m%d)
+          TARGETS=(
+            "https://wikinews.ford-red.workers.dev/"
+            "https://wikinews.ford-red.workers.dev/$YESTERDAY"
+          )
+          i=0
+          for url in "${TARGETS[@]}"; do
+            i=$((i+1))
+            echo "== Lighthouse $url"
+            npx -y lighthouse@13.9.1 "$url" \
+              --quiet \
+              --output=json \
+              --output-path="/tmp/lh/$i.json" \
+              --chrome-flags="--headless --no-sandbox --disable-dev-shm-usage" \
+              --form-factor=mobile \
+              --only-categories=performance,accessibility,best-practices,seo
+          done
+
+      - name: Assert category scores and zero-score audits
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          failed = False
+          for path in sorted(glob.glob("/tmp/lh/*.json")):
+              d = json.load(open(path))
+              r = d.get("lighthouseResult") or d  # LH13 emits the result at top level
+              print(f"== {r.get('finalDisplayedUrl', path)}")
+              for name in ["performance", "accessibility", "best-practices", "seo"]:
+                  score = r["categories"][name]["score"]
+                  print(f"  {name}: {None if score is None else round(score * 100)}")
+                  if score is None or score < 0.90:
+                      failed = True
+              for aid, a in r["audits"].items():
+                  if a.get("score") == 0 and a.get("scoreDisplayMode") in ("binary", "numeric"):
+                      print(f"  failing audit: {aid} — {a.get('title')}")
+                      failed = True
+          if failed:
+              print("Lighthouse gate FAILED")
+              sys.exit(1)
+          print("Lighthouse gate OK")
+          PY
