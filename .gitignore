@@ -24,4 +24,5 @@ __pycache__
 .coverage
 
 .wrangler/
+.cloudflare/
 node_modules/
