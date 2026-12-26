@@ -11,15 +11,19 @@
 //
 // Auth (first match):
 //   1. CLOUDFLARE_API_TOKEN env var
-//   2. Wrangler OAuth token (~/.wrangler/config/default.toml, after `wrangler login`)
+//   2. macOS Keychain item `wikinews-deploy-token` (scoped API token:
+//      Workers Scripts Read+Write on this account; rotate/revoke in the
+//      dashboard under My Profile > API Tokens, name `wikinews-deploy`)
+// Wrangler's interactive OAuth login is NOT used: it expires on its own
+// schedule and broke deploys mid-session on 2026-12-26.
 // Account: CLOUDFLARE_ACCOUNT_ID env var, else the sole account on the token.
 // ADMIN_TOKEN env var is required (the secret_text binding for the
 // __admin endpoints; uploads without it would drop the existing secret).
 // Usage: ADMIN_TOKEN=... CLOUDFLARE_API_TOKEN=... node scripts/deploy.mjs [--dry-run]
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
-import { tmpdir, homedir } from "node:os";
+import { readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -49,18 +53,12 @@ const annotations = {
   "workers/message": `git ${gitSha.slice(0, 9)} ${gitSubject}`.slice(0, 1000),
 };
 
-function wranglerOauthToken() {
-  const candidates = [
-    join(homedir(), "Library/Preferences/.wrangler/config/default.toml"),
-    join(homedir(), ".config/.wrangler/config/default.toml"),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) {
-      const m = readFileSync(p, "utf8").match(/oauth_token\s*=\s*"([^"]+)"/);
-      if (m) return m[1];
-    }
+function keychainToken() {
+  try {
+    return execFileSync("security", ["find-generic-password", "-s", "wikinews-deploy-token", "-w"], { encoding: "utf8" }).trim() || null;
+  } catch {
+    return null;
   }
-  return null;
 }
 
 const adminToken = process.env.ADMIN_TOKEN ?? "";
@@ -91,9 +89,9 @@ if (dryRun) {
   process.exit(0);
 }
 
-const token = process.env.CLOUDFLARE_API_TOKEN || wranglerOauthToken();
+const token = process.env.CLOUDFLARE_API_TOKEN || keychainToken();
 if (!token) {
-  throw new Error("No Cloudflare token: set CLOUDFLARE_API_TOKEN or run `wrangler login` first");
+  throw new Error("No Cloudflare API token: set CLOUDFLARE_API_TOKEN, or store a scoped token (Workers Scripts Read+Write) in Keychain item `wikinews-deploy-token`");
 }
 
 const api = async (method, path, body) => {

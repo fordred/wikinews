@@ -144,6 +144,10 @@ CF isolate; busy poll invocation ~0.2–0.5ms of the 10ms CPU cap.
 
 ## Deploy notes
 
+Auth is a scoped Cloudflare API token (`wikinews-deploy`: Workers Scripts
+Read+Write, this account only) via `CLOUDFLARE_API_TOKEN` env or the macOS
+Keychain item `wikinews-deploy-token`; wrangler's interactive OAuth login
+is not used (it expired mid-session 2026-12-26 and broke deploys).
 Preferred: `ADMIN_TOKEN=... node scripts/deploy.mjs` — bundles via
 esbuild and uploads via API with `workers/commit_sha` +
 `workers/message` version annotations (git SHA + subject), so every
