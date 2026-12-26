@@ -223,11 +223,16 @@ skip the packet cost. External links are constrained to http(s).
   `If-None-Match: *` no-304-on-missing fix, pinned canonical origin,
   dead `buildSitemap` removed (oracle moved to tests), watchdog
   rotating historical-day sample.
-- Auto-deploy batch (2026-12-26): `deploy-main` workflow (`workflow_run`
-  after green `worker-ci` on `main`, deployed-commit path filter,
-  `deploy.mjs` unchanged; Workers Builds rejected — no purge/verify,
-  deploys before required checks); `CLOUDFLARE_API_TOKEN` repo secret
-  set from the Keychain item via stdin (value never printed).
+- Auto-deploy batch (2026-12-26): `deploy` job in `worker-ci`
+  (main-push only, `needs`-gated on all test jobs, deployed-commit
+  path filter, `deploy.mjs` unchanged; Workers Builds rejected — no
+  purge/verify, deploys before required checks);
+  `CLOUDFLARE_API_TOKEN` repo secret set from the Keychain item via
+  stdin (value never printed). First cut ran as a separate
+  `workflow_run` workflow (`deploy-main.yml`, commit `6ebcddd4f`),
+  folded into `worker-ci` the same day after review (one run to watch;
+  cancel-in-progress disabled for main pushes so a queueing merge
+  cannot kill a deploy mid-upload).
 - Interaction batch (2026-12-26): speculation rules (prefetch both nav
   targets, prerender only pre-today; per-page CSP script-src hash
   injected per response — Chrome blocks unhashed speculation JSON, and
@@ -246,7 +251,7 @@ skip the packet cost. External links are constrained to http(s).
   via admin purge; exit 1 when cron stale/degraded even after healing);
   weekly `lighthouse-weekly` (lab CWV/scored-audit regression gate
   against the live site — no client RUM, by design);
-  `deploy-main` (auto-deploy after green `worker-ci` on `main`,
+  `deploy` job (auto-deploy on main pushes after all test jobs pass,
   worker-path-filtered via the deployed-commit annotation).
 
 ## Deploy notes
@@ -255,18 +260,21 @@ Auth is a scoped Cloudflare API token (`wikinews-deploy`: Workers Scripts
 Read+Write, this account only) via `CLOUDFLARE_API_TOKEN` env or the macOS
 Keychain item `wikinews-deploy-token`; wrangler's interactive OAuth login
 is not used (it expired mid-session 2026-12-26 and broke deploys).
-Auto-deploy (`deploy-main` workflow): fires on successful `worker-ci`
-completion for pushes to `main` — never on the push itself, so the
-required checks gate it (Workers Builds was rejected: push-triggered
-`wrangler deploy` has no cache purge or post-deploy verification and
-races CI). It resolves the deployed commit from the live version's
-`workers/commit_sha` annotation and deploys via this same script only
-if `worker/src/**`, `worker/wrangler.jsonc`, `worker/package*.json`,
-or `scripts/deploy.mjs` changed since; an unresolvable deployed
-commit defaults to deploy. Repo secrets: `CLOUDFLARE_API_TOKEN` (same
+Auto-deploy (`deploy` job in `worker-ci`): runs only on pushes to
+`main` and only when every test job passes (`needs` — Workers Builds
+was rejected: push-triggered `wrangler deploy` has no cache purge or
+post-deploy verification and races CI). It resolves the deployed
+commit from the live version's `workers/commit_sha` annotation and
+deploys via this same script only if `worker/src/**`,
+`worker/wrangler.jsonc`, `worker/package*.json`, or
+`scripts/deploy.mjs` changed since; an unresolvable deployed commit
+defaults to deploy. Repo secrets: `CLOUDFLARE_API_TOKEN` (same
 scoped token) + `WIKINEWS_ADMIN_TOKEN` (the watchdog's, mapped to
-`ADMIN_TOKEN`); a missing CF secret warns and skips. Manual deploy
-and `--rollback` are unchanged.
+`ADMIN_TOKEN`); a missing CF secret warns and skips. Workflow
+concurrency disables cancel-in-progress for main pushes so a newer
+merge cannot cancel a deploy between upload and purge/verify (PR and
+branch runs still cancel stale runs). Manual deploy and `--rollback`
+are unchanged.
 Preferred: `ADMIN_TOKEN=... node scripts/deploy.mjs` — bundles with the
 pinned local esbuild (`npm ci` in `worker/` first; never `npx -y`) into a
 private temp dir, refuses a dirty tree unless `--allow-dirty`, uploads via
