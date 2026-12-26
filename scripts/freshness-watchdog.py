@@ -13,9 +13,9 @@ purge. Exit 0 = healthy or drift healed; 1 = degraded/dead cron (purged
 if token present) or drift without a token; other errors raise.
 """
 
+import hashlib
 import json
 import os
-import random
 import re
 import time
 import urllib.error
@@ -111,15 +111,24 @@ def sample_historical_dates(now: datetime, count: int = HISTORICAL_SAMPLE_COUNT)
     total = (end - ARCHIVE_START).days + 1
     if total <= 0 or count <= 0:
         return []
-    rng = random.Random(int(now.timestamp()) // 3600)
-    picked: set[int] = {rng.randrange(total)}
+    # Indices are hash-derived from the hour-bucket seed (deterministic
+    # across reruns, no RNG state): stream(counter) is effectively
+    # uniform, modulo bias is irrelevant at this scale.
+    bucket = int(now.timestamp()) // 3600
+
+    def stream(counter: int) -> int:
+        return int.from_bytes(hashlib.sha256(f"{bucket}:{counter}".encode()).digest()[:8], "big")
+
+    picked: set[int] = {stream(0) % total}
     recent_start = max(0, total - RECENT_SAMPLE_WINDOW_DAYS)
     # Remaining draws come from the recent window; bounded attempts in
     # case the window is tiny (early archive) and already picked.
+    counter = 1
     for _ in range(10 * count):
         if len(picked) >= min(count, total):
             break
-        picked.add(rng.randrange(recent_start, total))
+        picked.add(recent_start + stream(counter) % (total - recent_start))
+        counter += 1
     return sorted(ARCHIVE_START + timedelta(days=i) for i in picked)
 
 
