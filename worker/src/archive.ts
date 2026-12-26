@@ -12,6 +12,42 @@ export function buildSitemap(origin: string, todayIso: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`;
 }
 
+const SITEMAP_HEAD = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
+const SITEMAP_TAIL = `</urlset>\n`;
+
+/** Streamed sitemap: yields ~500 URLs per chunk so a cache miss never
+ * materialises the 9k-entry / 611 KB string (measured ~5.6 ms CPU +
+ * 611 KB allocation in one invocation). Edge caching (s-maxage + SWR)
+ * means this runs at most about once per PoP per day. */
+export function sitemapStream(origin: string, todayIso: string): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  const upto = new Date(`${todayIso}T00:00:00Z`);
+  let iter: Generator<string> | null = null;
+  let headSent = false;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!headSent) {
+        headSent = true;
+        iter = allDayIsos(upto);
+        controller.enqueue(enc.encode(SITEMAP_HEAD));
+        return;
+      }
+      const lines: string[] = [];
+      for (let i = 0; i < 500; i++) {
+        const next = iter?.next();
+        if (!next || next.done) break;
+        lines.push(`<url><loc>${origin}/${slugForIso(next.value)}</loc></url>`);
+      }
+      if (lines.length) {
+        controller.enqueue(enc.encode(`${lines.join("\n")}\n`));
+        return;
+      }
+      controller.enqueue(enc.encode(SITEMAP_TAIL));
+      controller.close();
+    },
+  });
+}
+
 export type ArchiveRoute =
   | { kind: "index" }
   | { kind: "year"; year: number }

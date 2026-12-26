@@ -22,15 +22,11 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install Bandit
-        run: pipx install bandit
-
-      # Bandit has no SARIF formatter; this gates on findings in CI logs only
-      # (GitHub's Bandit tool page remains historical MSDO-era data).
-      - name: Run Bandit
-        run: bandit -r scripts
-
-      - name: Compare live revids and self-heal drift
+        with:
+          persist-credentials: false
+      # Bandit runs in PR CI (worker-ci `python` job), never here: a scanner
+      # install/findings failure must not gate scheduled self-healing.
+      - name: Compare live revids, check cron liveness, and self-heal drift
         env:
           WIKINEWS_ADMIN_TOKEN: ${{ secrets.WIKINEWS_ADMIN_TOKEN }}
         run: python3 scripts/freshness-watchdog.py

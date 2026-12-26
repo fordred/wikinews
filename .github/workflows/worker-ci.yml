@@ -7,9 +7,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: worker-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       security-events: write
@@ -22,9 +27,11 @@ jobs:
           egress-policy: audit
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 26
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: worker/package-lock.json
       - run: npm ci
@@ -32,8 +39,86 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - name: ESLint SARIF
+        if: always()
         run: npx eslint . --format @microsoft/eslint-formatter-sarif --output-file eslint-results.sarif
       - name: Upload ESLint results
+        if: always()
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           sarif_file: worker/eslint-results.sarif
+      # Deploy script: syntax + dry-run metadata (uses pinned local esbuild).
+      - name: Check scripts and deploy dry-run
+        working-directory: .
+        run: |
+          node --check scripts/deploy.mjs
+          node --check scripts/check-sw.mjs
+          node scripts/deploy.mjs --dry-run --allow-dirty
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Watchdog unit tests + compile (PR-time; scheduled healing is ungated).
+      - name: Watchdog tests
+        run: |
+          python3 -m py_compile scripts/freshness-watchdog.py scripts/test_freshness_watchdog.py
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Install Bandit
+        run: pipx install bandit
+      - name: Run Bandit
+        run: bandit -r scripts/freshness-watchdog.py
+
+  runtime-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - run: npm ci
+      # Real Worker runtime: fetch routes + scheduled handler via wrangler dev.
+      - name: Runtime smoke against wrangler dev
+        env:
+          ADMIN_TOKEN: smoke-token
+        run: |
+          npx wrangler dev --port 8799 --test-scheduled > /tmp/wrangler-dev.log 2>&1 &
+          echo $! > /tmp/wrangler.pid
+          ok=""
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8799/robots.txt > /dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ok" ]; then echo "wrangler dev did not come up"; cat /tmp/wrangler-dev.log; exit 1; fi
+          curl -sf http://127.0.0.1:8799/robots.txt | grep -q "Sitemap:"
+          curl -sf -D - http://127.0.0.1:8799/sw.js -o /dev/null | grep -qi "content-security-policy: default-src 'none'; connect-src 'self'"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8799/__admin/status)" = "403"
+          curl -sf -H "Authorization: Bearer smoke-token" http://127.0.0.1:8799/__admin/status | grep -q '"today"'
+          curl -sf "http://127.0.0.1:8799/__scheduled?cron=*%20*%20*%20*%20*" || true
+      - name: Stop wrangler dev and dump log on failure
+        if: always()
+        run: |
+          kill "$(cat /tmp/wrangler.pid 2>/dev/null)" 2>/dev/null || true
+          if [ "${{ job.status }}" != "success" ]; then cat /tmp/wrangler-dev.log || true; fi

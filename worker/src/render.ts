@@ -101,15 +101,32 @@ function linkContext(plainBefore: string): string {
     else sentences.push(seg);
   }
   let ctx = sentences[sentences.length - 1] ?? flat;
-  if (ctx.length > 180) {
-    ctx = ctx.slice(0, 180).replace(/\s+\S*$/, "");
+  // Cap 80 (was 180): the aria-label is packet budget on every full-day
+  // page, and the first ~80 chars already identify the story sentence.
+  if (ctx.length > 80) {
+    ctx = ctx.slice(0, 80).replace(/\s+\S*$/, "");
   } else if (ctx.length < 40 && flat.length > ctx.length) {
-    ctx = flat.length > 180 ? flat.slice(-180).replace(/^\S*\s/, "") : flat;
+    ctx = flat.length > 80 ? flat.slice(-80).replace(/^\S*\s/, "") : flat;
   }
   return ctx;
 }
 
-function inline(text: string): string {
+/** Labels of external source links that occur more than once in `text`.
+ * Only repeated labels need story-context aria-labels (identical-link
+ * audits); a unique "(Reuters)" is already distinguishable, so emitting
+ * the (packet-expensive) context for it too is waste. */
+function externalLabelCounts(text: string): Set<string> {
+  const counts = new Map<string, number>();
+  for (const m of text.matchAll(/\[https?:\/\/[^\s\]]{1,2000}(?:[ \t]+([^\]]{0,1000}))?\]/g)) {
+    const label = (m[1] ?? "").replace(/'''|''/g, "").trim();
+    if (label && label.length <= 40) counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const dup = new Set<string>();
+  for (const [label, n] of counts) if (n >= 2) dup.add(label);
+  return dup;
+}
+
+function inline(text: string, dupLabels?: ReadonlySet<string>): string {
   let out = "";
   let last = 0;
   let plainBefore = "";
@@ -151,13 +168,16 @@ function inline(text: string): string {
     } else {
       const label = (m[4] ?? m[3]).replace(/'''|''/g, "").trim();
       let aria = "";
-      if (m[4] !== undefined && label.length <= 40) {
+      if (m[4] !== undefined && label.length <= 40 && (dupLabels === undefined || dupLabels.has(label))) {
         const ctx = linkContext(plainBefore);
         if (ctx) aria = ` aria-label="${esc(`${label} — ${ctx}`)}"`;
       }
       out += `<a href="${esc(m[3])}"${aria}>${esc(label)}</a>`;
       plainBefore += label;
     }
+    // Bound context rescans: linkContext only needs the tail (~last
+    // sentence), so drop the head once plainBefore grows past 2k chars.
+    if (plainBefore.length > 2000) plainBefore = plainBefore.slice(-500);
     last = matchEnd;
   }
   out += emphasis(esc(text.slice(last)));
@@ -255,6 +275,7 @@ export function renderWikitext(wt: string): string {
     if (trimmed.endsWith("}}")) body = trimmed.slice(0, -2);
   }
   const clean = stripTemplates(body);
+  const dupLabels = externalLabelCounts(clean);
   const out = [];
   let depth = 0; // current <ul> nesting depth
   let liOpen = false;
@@ -288,21 +309,21 @@ export function renderWikitext(wt: string): string {
     if (bold) {
       setDepth(0);
       closeLi();
-      out.push(`<h2>${inline(bold[1])}</h2>`);
+      out.push(`<h2>${inline(bold[1], dupLabels)}</h2>`);
       continue;
     }
     const eqText = eqHeading(line);
     if (eqText !== null) {
       setDepth(0);
       closeLi();
-      out.push(`<h2>${inline(eqText)}</h2>`);
+      out.push(`<h2>${inline(eqText, dupLabels)}</h2>`);
       continue;
     }
     const semi = line.match(/^;([^:]+)$/);
     if (semi) {
       setDepth(0);
       closeLi();
-      out.push(`<h2>${inline(semi[1].trim())}</h2>`);
+      out.push(`<h2>${inline(semi[1].trim(), dupLabels)}</h2>`);
       continue;
     }
     const item = line.match(LIST_RE);
@@ -314,13 +335,13 @@ export function renderWikitext(wt: string): string {
       if (target < depth) setDepth(target);
       else if (target > depth) setDepth(target);
       else closeLi();
-      out.push(`<li>${inline(item[2])}`);
+      out.push(`<li>${inline(item[2], dupLabels)}`);
       liOpen = true;
       continue;
     }
     setDepth(0);
     closeLi();
-    out.push(`<p>${inline(line)}</p>`);
+    out.push(`<p>${inline(line, dupLabels)}</p>`);
   }
   setDepth(0);
   closeLi();
@@ -336,7 +357,7 @@ export function renderWikitext(wt: string): string {
 export const RENDER_SOURCE = [
   TEMPLATE_RE.source, LINK_RE.source, HEADING_BOLD_RE.source, LIST_RE.source, DROPPED_NS_RE.source,
   stripRefs, eqHeading, esc, emphasis, encodeWikiTarget, droppedLinkText, linkContext,
-  inline, stripComments, stripTables, stripTemplates, renderWikitext,
+  externalLabelCounts, inline, stripComments, stripTables, stripTemplates, renderWikitext,
 ].map((f) => f.toString()).join("\n");
 
 export const DAY_TITLE_RE = /^Portal:Current events\/\d{4} (January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}$/;
@@ -346,16 +367,50 @@ export interface RcEvent {
   type: string;
   revid?: number;
   timestamp?: string;
+  /** Log rows (deletes/moves) arrive as type:"log" — the discriminator is
+   * logtype/logaction, not type. Verified against the live API. */
+  logtype?: string;
+  logaction?: string;
 }
 
-/** Filter a RecentChanges array to current-events day pages; latest revid per title. */
+export function isDeleteEvent(e: RcEvent): boolean {
+  return e.type === "delete" || (e.type === "log" && (e.logtype === "delete" || e.logaction === "delete"));
+}
+
+function isMoveEvent(e: RcEvent): boolean {
+  return e.type === "move" || (e.type === "log" && (e.logtype === "move" || e.logaction === "move"));
+}
+
+/** Priority for "which event wins per title": a later delete must beat an
+ * earlier edit in the same window even though delete rows carry revid 0,
+ * so rank (delete > move > edit/new) compares before revid/timestamp. */
+function eventRank(e: RcEvent): number {
+  return isDeleteEvent(e) ? 2 : isMoveEvent(e) ? 1 : 0;
+}
+
+/** Filter a RecentChanges array to current-events day pages; winning
+ * event per title by rank, then revid, then timestamp. */
 export function filterDayChanges(events: RcEvent[]): Map<string, RcEvent> {
-  const byTitle = new Map();
+  const byTitle = new Map<string, RcEvent>();
   for (const e of events) {
     if (!DAY_TITLE_RE.test(e.title)) continue;
-    if (e.type !== "edit" && e.type !== "new" && e.type !== "move" && e.type !== "delete") continue;
+    const accepted =
+      e.type === "edit" || e.type === "new" || e.type === "move" || e.type === "delete" ||
+      (e.type === "log" && (isDeleteEvent(e) || isMoveEvent(e)));
+    if (!accepted) continue;
     const prev = byTitle.get(e.title);
-    if (!prev || (e.revid ?? 0) > (prev.revid ?? 0)) byTitle.set(e.title, e);
+    if (!prev) {
+      byTitle.set(e.title, e);
+      continue;
+    }
+    const rank = eventRank(e) - eventRank(prev);
+    if (rank > 0) byTitle.set(e.title, e);
+    else if (rank === 0) {
+      if ((e.revid ?? 0) > (prev.revid ?? 0)) byTitle.set(e.title, e);
+      else if ((e.revid ?? 0) === (prev.revid ?? 0) && (e.timestamp ?? "") > (prev.timestamp ?? "")) {
+        byTitle.set(e.title, e);
+      }
+    }
   }
   return byTitle;
 }

@@ -66,9 +66,16 @@ const chrome = spawn(bin, [
 let chromeStderr = "";
 chrome.stderr?.on("data", (d) => { chromeStderr += d.toString(); });
 
-const cleanup = () => {
-  chrome.kill("SIGTERM");
-  setTimeout(() => { try { chrome.kill("SIGKILL"); } catch { /* gone */ } }, 1500).unref();
+const cleanup = async () => {
+  if (chrome.exitCode === null) {
+    const exited = new Promise((resolve) => chrome.once("exit", () => resolve(true)));
+    chrome.kill("SIGTERM");
+    const done = await Promise.race([exited, sleep(2000).then(() => false)]);
+    if (!done) {
+      chrome.kill("SIGKILL");
+      await Promise.race([exited, sleep(2000)]);
+    }
+  }
   try { rmSync(profile, { recursive: true, force: true }); } catch { /* best effort */ }
 };
 
@@ -90,10 +97,13 @@ async function pageWsUrl() {
 let failed = false;
 try {
   const ws = new WebSocket(await pageWsUrl());
-  await new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = reject;
-  });
+  await Promise.race([
+    new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = reject;
+    }),
+    sleep(15000).then(() => { throw new Error("WebSocket open timed out"); }),
+  ]);
   let nextId = 1;
   const pending = new Map();
   const consoleErrors = [];
@@ -116,10 +126,21 @@ try {
       consoleErrors.push(msg.params.entry.text);
     }
   };
+  ws.onclose = () => {
+    for (const p of pending.values()) p.reject(new Error("WebSocket closed"));
+    pending.clear();
+  };
   const send = (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP ${method} timed out`));
+      }, 15000);
+      pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
       ws.send(JSON.stringify({ id, method, params }));
     });
   const evaluate = async (expression) => {
@@ -171,12 +192,16 @@ try {
     if (!after?.controlled) failed = true;
   }
   if (!last?.cacheKeys?.length) failed = true;
-  if (relevant.length) failed = true;
+  // Recheck after any reload: errors emitted during the forced reload
+  // phase are appended to consoleErrors after the first filter ran.
+  const relevantAfterReload = consoleErrors.filter((e) => /Content Security|Trusted|serviceWorker|Failed to register/i.test(e));
+  report.consoleErrors = relevantAfterReload;
+  if (relevantAfterReload.length) failed = true;
   ws.close();
 } catch (e) {
   console.error(`check-sw failed: ${e?.stack ?? e}`);
   failed = true;
 } finally {
-  cleanup();
+  await cleanup();
 }
 process.exit(failed ? 1 : 0);

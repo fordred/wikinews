@@ -9,13 +9,13 @@
 //   /sw.js (service worker), POST /__admin/purge (token-gated).
 
 import { renderWikitext, RENDER_SOURCE } from "./render.js";
-import { OversizedWikitextError, fetchContent, pollInvalidator, purgeTags, revidOnly, textLength } from "./ingest.js";
+import { OversizedWikitextError, fetchContent, pollInvalidator, purgeTags, revidAndSize, textLength } from "./ingest.js";
 import { NAV_CSS, navHtml } from "./nav.js";
 import {
-  buildSitemap, parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
+  parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, sitemapStream, type ArchiveRoute,
 } from "./archive.js";
 import {
-  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, slugForIso, titleForIso,
+  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, slugForIso, titleForDate, titleForIso,
 } from "./dates.js";
 import type { Env } from "./env.js";
 
@@ -105,12 +105,12 @@ const SW_LOGIC = `
 self.addEventListener("install", (e) => {
   e.waitUntil((async () => {
     const c = await caches.open(CACHE);
+    // Precache only "/" + yesterday: navigations are network-first, so
+    // precached copies are an offline fallback, not a packet saving.
+    // (Previously 8 pages were fetched on every install/version bump.)
     const now = new Date();
-    const urls = ["/"];
-    for (let i = 1; i <= 7; i++) {
-      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
-      urls.push("/" + String(d.getUTCFullYear()).slice(2).padStart(2, "0") + String(d.getUTCMonth() + 1).padStart(2, "0") + String(d.getUTCDate()).padStart(2, "0"));
-    }
+    const y = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1));
+    const urls = ["/", "/" + String(y.getUTCFullYear()).slice(2).padStart(2, "0") + String(y.getUTCMonth() + 1).padStart(2, "0") + String(y.getUTCDate()).padStart(2, "0")];
     await Promise.allSettled(urls.map((u) => c.add(u)));
     await self.skipWaiting();
   })());
@@ -131,7 +131,13 @@ self.addEventListener("fetch", (e) => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(req, { ignoreSearch: true });
     const network = fetch(req).then(async (res) => {
-      if (res.status === 200) await cache.put(req, res.clone());
+      if (res.status === 200) {
+        await cache.put(req, res.clone());
+        // Bound runtime growth: keep at most 16 entries per cache version
+        // (was unbounded — every visited day retained until version bump).
+        const keys = await cache.keys();
+        for (let i = 0; i + 16 < keys.length; i++) await cache.delete(keys[i]);
+      }
       else if (res.status === 404 || res.status === 410) await cache.delete(req);
       return res;
     }).catch(() => cached);
@@ -143,16 +149,51 @@ self.addEventListener("fetch", (e) => {
 
 const RENDER_VERSION = fnv1a(
   CSS + NAV_CSS + SW_REGISTER + SW_LOGIC + RENDER_SOURCE +
-  wrapPage.toString() + navHtml.toString() + humanDate.toString() + slugForIso.toString(),
+  wrapPage.toString() + navHtml.toString() + humanDate.toString() + slugForIso.toString() +
+  titleForIso.toString() + titleForDate.toString() + dateFromIso.toString() + isoForDate.toString() +
+  MONTHS.join(",") + START_ISO,
 );
 const SW_CACHE = `wikinews-v${RENDER_VERSION}`;
 const SW_JS = `const CACHE = "${SW_CACHE}";${SW_LOGIC}`;
 
+// NOTE: no named exports besides the default handler — workerd rejects
+// non-handler entry exports ("Incorrect type for map entry"). Deploy
+// tooling reads SW_CACHE from a throwaway appended-export bundle copy.
+
 export function cacheControlFor(iso: string, todayIso: string): string {
-  const hot = iso >= isoMinusDays(todayIso, 1);
-  return hot
-    ? "public, max-age=30, s-maxage=60, stale-while-revalidate=120, stale-if-error=86400"
-    : "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800";
+  if (iso >= todayIso) {
+    return "public, max-age=30, s-maxage=60, stale-while-revalidate=120, stale-if-error=86400";
+  }
+  if (iso === isoMinusDays(todayIso, 1)) {
+    // Yesterday: documented 300/300. Tag purge handles edits within ~1 min,
+    // so today's aggressive TTL bought nothing here but 10x revalidations.
+    return "public, max-age=300, s-maxage=300, stale-while-revalidate=3600, stale-if-error=86400";
+  }
+  return "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=604800";
+}
+
+/** Day-page ETag. Includes todayIso because the rendered nav (Tomorrow
+ * link state) depends on the current UTC day, not only on the revision:
+ * without it, a conditional request the day after publication wrongly
+ * 304s with yesterday's nav state baked into the cached body. */
+function dayEtag(revid: number, todayIso: string): string {
+  return `"${revid}-${todayIso}-r${RENDER_VERSION}"`;
+}
+
+/** Wikitext byte sizes from revprop=size: below this is a bare empty
+ * shell ({{Current events|top=no}} is 26 bytes; anything rendering real
+ * news is larger); at/above HEAD_DEFINITIVE_MIN_BYTES is definitely a
+ * real day page. Between them, HEAD/conditional fall through to the
+ * content fetch + rendered-text guard. */
+const EMPTY_SHELL_MAX_BYTES = 80;
+const HEAD_DEFINITIVE_MIN_BYTES = 1000;
+
+/** Revid embedded in the first entity-tag of an If-None-Match header, or
+ * null. Used for the KV-registry conditional fast path. */
+function etagRevid(header: string | null): number | null {
+  if (!header) return null;
+  const m = header.match(/"?(\d+)(?:-|")/);
+  return m ? Number(m[1]) : null;
 }
 
 function isoMinusDays(iso: string, days: number): string {
@@ -212,33 +253,44 @@ function handleArchive(request: Request, route: ArchiveRoute, todayIso: string):
   return new Response(request.method === "HEAD" ? null : full, { headers });
 }
 
+/** Admin JSON response: never cacheable (token-gated registry/purge data
+ * must not be stored by shared caches), empty body for HEAD. */
+function adminJson(request: Request, data: unknown, status = 200): Response {
+  const headers = sec({ "cache-control": "no-store", vary: "Authorization" });
+  if (request.method === "HEAD") return new Response(null, { status, headers });
+  return Response.json(data, { status, headers });
+}
+
+const TAG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+function isValidIsoDay(s: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && isoForDate(dateFromIso(s)) === s;
+}
+
 async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") {
-    return Response.json({ error: "method not allowed" }, { status: 405, headers: sec({}) });
+    return adminJson(request, { error: "method not allowed" }, 405);
   }
   const auth = adminAuth(request, env);
   if (!auth.ok) {
-    return Response.json(
-      { error: auth.status === 404 ? "not found" : "forbidden" },
-      { status: auth.status, headers: sec({}) },
-    );
+    return adminJson(request, { error: auth.status === 404 ? "not found" : "forbidden" }, auth.status);
   }
   let tags: string[] = [];
-  let urls: string[] = [];
+  const urls: string[] = [];
   let body: { tags?: unknown; days?: unknown; urls?: unknown };
   try {
     const parsed: unknown = await request.json();
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return Response.json({ error: "request body must be a JSON object" }, { status: 400, headers: sec({}) });
+      return adminJson(request, { error: "request body must be a JSON object" }, 400);
     }
     body = parsed as { tags?: unknown; days?: unknown; urls?: unknown };
   } catch (e) {
     console.error("admin purge: invalid JSON body", String(e).slice(0, 200));
-    return Response.json({ error: "invalid JSON body" }, { status: 400, headers: sec({}) });
+    return adminJson(request, { error: "invalid JSON body" }, 400);
   }
   for (const key of ["tags", "days", "urls"] as const) {
     if (body[key] !== undefined && !Array.isArray(body[key])) {
-      return Response.json({ error: `${key} must be an array` }, { status: 400, headers: sec({}) });
+      return adminJson(request, { error: `${key} must be an array` }, 400);
     }
   }
   const hasSelector = body.tags !== undefined || body.days !== undefined || body.urls !== undefined;
@@ -246,26 +298,43 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
     // Explicit {} = purge everything tagged wikinews (deploy-time flush).
     tags = ["wikinews"];
   } else {
+    // tags + days union (previously tags silently shadowed days).
     if (Array.isArray(body.tags)) {
-      tags = body.tags.filter((t): t is string => typeof t === "string").slice(0, 100);
-    } else if (Array.isArray(body.days)) {
-      tags = body.days
-        .filter((d): d is string => typeof d === "string")
-        .map((d) => `day-${d}`)
-        .slice(0, 100);
+      for (const t of body.tags) {
+        if (typeof t !== "string" || !TAG_RE.test(t)) {
+          return adminJson(request, { error: `invalid tag: ${String(t).slice(0, 80)}` }, 400);
+        }
+        tags.push(t);
+      }
+    }
+    if (Array.isArray(body.days)) {
+      for (const d of body.days) {
+        if (typeof d !== "string" || !isValidIsoDay(d)) {
+          return adminJson(request, { error: `invalid day: ${String(d).slice(0, 80)}` }, 400);
+        }
+        tags.push(`day-${d}`);
+      }
+    }
+    tags = [...new Set(tags)];
+    if (tags.length > 100) {
+      return adminJson(request, { error: "too many tags: chunk purge requests at 100 tags" }, 400);
     }
     if (Array.isArray(body.urls)) {
       const origin = new URL(request.url).origin;
-      urls = body.urls
-        .filter((u): u is string => typeof u === "string")
-        .map((u) => (u.startsWith("/") ? `${origin}${u}` : u))
-        .slice(0, 100);
+      for (const u of body.urls) {
+        // Same-origin relative paths only: absolute/foreign URLs, "//host"
+        // scheme-relative and backslash tricks are rejected.
+        if (typeof u !== "string" || u.length > 2048 || !u.startsWith("/") || u.startsWith("//") || u.includes("\\")) {
+          return adminJson(request, { error: `invalid purge url: ${String(u).slice(0, 80)}` }, 400);
+        }
+        urls.push(`${origin}${u}`);
+      }
+      if (urls.length > 100) {
+        return adminJson(request, { error: "too many urls: chunk purge requests at 100 urls" }, 400);
+      }
     }
     if (!tags.length && !urls.length) {
-      return Response.json(
-        { error: "empty purge request: provide non-empty tags, days, or urls (or {} to purge all)" },
-        { status: 400, headers: sec({}) },
-      );
+      return adminJson(request, { error: "empty purge request: provide non-empty tags, days, or urls (or {} to purge all)" }, 400);
     }
   }
   let purgeFailed = false;
@@ -285,9 +354,9 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
     }
   }
   if (purgeFailed) {
-    return Response.json({ error: "cache purge failed", purged: tags, purgedUrls: urls }, { status: 502, headers: sec({}) });
+    return adminJson(request, { error: "cache purge failed", purged: tags, purgedUrls: urls }, 502);
   }
-  return Response.json({ purged: tags, purgedUrls: urls }, { headers: sec({}) });
+  return adminJson(request, { purged: tags, purgedUrls: urls });
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -312,33 +381,49 @@ function adminAuth(request: Request, env: Env): AdminAuth {
 
 async function handleAdminStatus(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return Response.json({ error: "method not allowed" }, { status: 405, headers: sec({}) });
+    return adminJson(request, { error: "method not allowed" }, 405);
   }
   const auth = adminAuth(request, env);
   if (!auth.ok) {
-    return Response.json(
-      { error: auth.status === 404 ? "not found" : "forbidden" },
-      { status: auth.status, headers: sec({}) },
-    );
+    return adminJson(request, { error: auth.status === 404 ? "not found" : "forbidden" }, auth.status);
   }
+  // Registry via KV list metadata (poller stores revid in metadata), so
+  // this is ceil(N/1000) list calls and zero per-key reads in the common
+  // case. Values written before metadata existed fall back to a read.
+  // Paginates on cursor; a KV failure is a 503, never a healthy-looking
+  // empty registry.
   const registry: Record<string, number> = {};
+  let degraded = false;
   try {
-    const listed = await env.KV.list({ prefix: "rev:" });
-    for (const k of listed.keys) {
-      const v = await env.KV.get(k.name);
-      if (v !== null) registry[k.name.slice(4)] = Number(v);
-    }
+    let cursor: string | undefined;
+    do {
+      const listed = await env.KV.list({ prefix: "rev:", cursor });
+      for (const k of listed.keys) {
+        const meta = k.metadata;
+        const metaRevid =
+          meta && typeof meta === "object" && "revid" in meta ? meta.revid : undefined;
+        if (typeof metaRevid === "number") {
+          registry[k.name.slice(4)] = metaRevid;
+        } else {
+          const v = await env.KV.get(k.name);
+          if (v !== null) registry[k.name.slice(4)] = Number(v);
+        }
+      }
+      cursor = listed.list_complete === false ? listed.cursor : undefined;
+    } while (cursor);
   } catch (e) {
     console.error("status: KV list failed", String(e).slice(0, 200));
+    return adminJson(request, { error: "registry unavailable" }, 503);
   }
   let lastPoll: unknown = null;
   try {
     const raw = await env.KV.get("meta:lastpoll");
     if (raw) lastPoll = JSON.parse(raw);
   } catch (e) {
+    degraded = true;
     console.error("status: lastpoll read failed", String(e).slice(0, 200));
   }
-  return Response.json({ today: isoForDate(new Date()), registry, lastPoll }, { headers: sec({}) });
+  return adminJson(request, { today: isoForDate(new Date()), registry, lastPoll, ...(degraded ? { degraded: true } : {}) });
 }
 
 function handleRobots(request: Request, origin: string): Response {
@@ -346,17 +431,21 @@ function handleRobots(request: Request, origin: string): Response {
     return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
   }
   const body = `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`;
-  return new Response(request.method === "HEAD" ? null : body, {
-    headers: sec({
-      "content-type": "text/plain; charset=utf-8",
-      "cache-control": "public, max-age=86400, s-maxage=86400",
-      "cache-tag": "wikinews,robots",
-    }),
+  const etag = `"robots-${fnv1a(body)}"`;
+  const headers = sec({
+    "content-type": "text/plain; charset=utf-8",
+    etag,
+    "cache-control": "public, max-age=86400, s-maxage=86400",
+    "cache-tag": "wikinews,robots",
   });
+  if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(request.method === "HEAD" ? null : body, { headers });
 }
 
 async function handleSitemap(
-  request: Request, origin: string, env: Env, ctx: ExecutionContext,
+  request: Request, origin: string,
 ): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
@@ -375,44 +464,25 @@ async function handleSitemap(
   if (request.method === "HEAD") {
     return new Response(null, { headers });
   }
-  // Serve the poller-maintained KV copy when current; generate (and store
-  // for other PoPs) only on the first miss of the day.
-  let body: string | null = null;
-  try {
-    if ((await env.KV.get("meta:sitemap-date")) === todayIso) {
-      body = await env.KV.get("meta:sitemap");
-    }
-  } catch (e) {
-    console.error("sitemap KV read failed", String(e).slice(0, 200));
-  }
-  if (!body) {
-    body = buildSitemap(origin, todayIso);
-    const generated = body;
-    ctx.waitUntil(
-      (async () => {
-        try {
-          await env.KV.put("meta:sitemap", generated);
-          await env.KV.put("meta:sitemap-date", todayIso);
-        } catch (e) {
-          console.error("sitemap KV store failed", String(e).slice(0, 200));
-        }
-      })(),
-    );
-  }
-  return new Response(body, { headers });
+  // Streamed generation (see sitemapStream): no 611 KB string build and
+  // no KV copy to keep in sync. Edge cache absorbs repeats per PoP.
+  return new Response(sitemapStream(origin, todayIso), { headers });
 }
 
 /** No-news shell for a missing in-range day: normal day-page chrome, 404. */
-function noNewsResponse(iso: string, todayIso: string, origin: string, method: string): Response {
+function noNewsResponse(iso: string, todayIso: string, origin: string, method: string, ifNoneMatch?: string | null): Response {
   const placeholder = wrapPage(iso, 0, "<p>No news for this date.</p>", todayIso, undefined, origin);
-  return new Response(method === "HEAD" ? null : placeholder, {
-    status: 404,
-    headers: sec({
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "public, max-age=60",
-      "cache-tag": `wikinews,day-${iso}`,
-    }),
+  const etag = `"0-${iso}-${todayIso}-r${RENDER_VERSION}"`;
+  const headers = sec({
+    "content-type": "text/html; charset=utf-8",
+    etag,
+    "cache-control": "public, max-age=60, s-maxage=60",
+    "cache-tag": `wikinews,day-${iso}`,
   });
+  if (ifNoneMatchMatches(ifNoneMatch ?? null, etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(method === "HEAD" ? null : placeholder, { status: 404, headers });
 }
 
 export default {
@@ -427,7 +497,11 @@ export default {
       url.search &&
       !url.pathname.startsWith("/__admin")
     ) {
-      return new Response(null, { status: 302, headers: sec({ location: url.pathname }) });
+      // Collapse leading slashes: pathname "//evil.example/" (from
+      // "//evil.example/?x=1", backslash-normalised by the URL parser)
+      // would otherwise become a scheme-relative off-origin redirect.
+      const location = `/${url.pathname.replace(/^\/+/, "")}`;
+      return new Response(null, { status: 302, headers: sec({ location }) });
     }
     if (url.pathname === "/sw.js") {
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -436,12 +510,17 @@ export default {
       // Worker CSP, not the document one: default-src 'none' would block the
       // SW context's own fetch() (connect-src fallback), failing install at
       // caches.addAll(["/"]). The fetch handler only proxies same-origin GETs.
+      const swEtag = `"sw-r${RENDER_VERSION}"`;
       const swHeaders = sec({
         "content-type": "text/javascript; charset=utf-8",
+        etag: swEtag,
         "cache-control": "public, max-age=0, must-revalidate",
         "cache-tag": "wikinews,sw",
       });
       swHeaders["content-security-policy"] = "default-src 'none'; connect-src 'self'";
+      if (ifNoneMatchMatches(request.headers.get("if-none-match"), swEtag)) {
+        return new Response(null, { status: 304, headers: swHeaders });
+      }
       return new Response(request.method === "HEAD" ? null : SW_JS, { headers: swHeaders });
     }
 
@@ -452,7 +531,7 @@ export default {
       return handleRobots(request, url.origin);
     }
     if (url.pathname === "/sitemap.xml") {
-      return handleSitemap(request, url.origin, env, ctx);
+      return handleSitemap(request, url.origin);
     }
 
     const todayIso = isoForDate(new Date());
@@ -490,7 +569,7 @@ export default {
     // Beyond tomorrow no day page can exist yet (every timezone is at most
     // tomorrow): render the no-news shell directly, skipping upstream.
     if ("iso" in route && route.iso > tomorrowIso) {
-      return noNewsResponse(route.iso, todayIso, url.origin, request.method);
+      return noNewsResponse(route.iso, todayIso, url.origin, request.method, request.headers.get("if-none-match"));
     }
 
     const candidates: string[] = "iso" in route ? [route.iso] : [todayIso, yesterdayIso];
@@ -501,29 +580,64 @@ export default {
       const title = titleForIso(iso);
       const tags = ["wikinews", `day-${iso}`, ...("home" in route ? ["current"] : [])];
       try {
-        // Conditional GETs (browser or platform revalidation) use a cheap
-        // revid-only check first, answering 304 without a content fetch.
-        // HEAD deliberately skips it: a revid alone cannot distinguish an
-        // empty shell (page created, no news yet — GET 404s) from a real
-        // page, so HEAD takes the content path below (guard included) and
-        // returns headers only. Plain misses likewise go straight to the
-        // single content fetch, which also returns the revid.
-        if (conditional && request.method !== "HEAD") {
-          const revid = await revidOnly(title);
-          if (revid === null) continue;
-          const etag = `"${revid}-r${RENDER_VERSION}"`;
-          if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
-            return new Response(null, {
-              status: 304,
-              headers: sec({
-                "content-type": "text/html; charset=utf-8",
-                etag,
-                "cache-control": cacheControlFor(iso, todayIso),
-                "cache-tag": tags.join(","),
-              }),
-            });
+        // Conditional requests and HEAD first do a cheap revid+size check.
+        // - KV fast path: if the client's revid equals the poller registry
+        //   revid, answer 304 with zero upstream calls; if the client is
+        //   behind the registry, skip straight to the content fetch.
+        // - Size < EMPTY_SHELL_MAX: bare template shell (page created, no
+        //   news yet) — skip the content fetch, try next candidate / 404.
+        // - HEAD with size >= HEAD_DEFINITIVE_MIN: definitely a real page,
+        //   answer headers-only from revid (ETag is revid+date+version).
+        // - HEAD in the ambiguous band, and GET mismatches, fall through
+        //   to the single content fetch (emptiness guard needs content).
+        // Plain GET misses go straight to that content fetch too.
+        if (conditional || request.method === "HEAD") {
+          const inm = request.headers.get("if-none-match");
+          const clientRevid = etagRevid(inm);
+          let regRevid: number | null = null;
+          if (clientRevid !== null) {
+            try {
+              regRevid = Number((await env.KV.get(`rev:${iso}`)) ?? "") || null;
+            } catch { /* registry read best-effort; upstream check below */ }
           }
-          // Mismatch: fall through to the content fetch.
+          if (conditional && regRevid !== null && clientRevid === regRevid) {
+            const etag = dayEtag(regRevid, todayIso);
+            if (ifNoneMatchMatches(inm, etag)) {
+              return new Response(null, {
+                status: 304,
+                headers: sec({
+                  "content-type": "text/html; charset=utf-8",
+                  etag,
+                  "cache-control": cacheControlFor(iso, todayIso),
+                  "cache-tag": tags.join(","),
+                }),
+              });
+            }
+          }
+          const behindRegistry =
+            regRevid !== null && clientRevid !== null && clientRevid < regRevid;
+          if (!behindRegistry) {
+            const info = await revidAndSize(title);
+            if (!info) continue;
+            if (info.size !== undefined && info.size < EMPTY_SHELL_MAX_BYTES) continue;
+            const etag = dayEtag(info.revid, todayIso);
+            const headers = sec({
+              "content-type": "text/html; charset=utf-8",
+              etag,
+              "cache-control": cacheControlFor(iso, todayIso),
+              "cache-tag": tags.join(","),
+            });
+            if (conditional && ifNoneMatchMatches(inm, etag)) {
+              return new Response(null, { status: 304, headers });
+            }
+            if (
+              request.method === "HEAD" && info.size !== undefined &&
+              info.size >= HEAD_DEFINITIVE_MIN_BYTES
+            ) {
+              return new Response(null, { headers });
+            }
+            // GET mismatch / ambiguous HEAD: fall through to content fetch.
+          }
         }
 
         const content = await fetchContent(title);
@@ -532,7 +646,7 @@ export default {
         const bodyHtml = renderWikitext(content.wikitext);
         if (textLength(bodyHtml) < 40) continue; // day page created, no news yet
 
-        const etag = `"${content.revid}-r${RENDER_VERSION}"`;
+        const etag = dayEtag(content.revid, todayIso);
         const headers = sec({
           "content-type": "text/html; charset=utf-8",
           etag,
@@ -557,9 +671,14 @@ export default {
     }
 
     if (upstreamFailed) {
+      const errTags = [
+        "wikinews",
+        ...candidates.map((c) => `day-${c}`),
+        ...("home" in route ? ["current"] : []),
+      ];
       return new Response("Upstream unavailable", {
         status: 502,
-        headers: sec({ "cache-control": "public, max-age=30", "cache-tag": "wikinews,current" }),
+        headers: sec({ "cache-control": "public, max-age=30", "cache-tag": errTags.join(",") }),
       });
     }
     // In-range day with no Wikipedia page (or an empty shell) yet: render
@@ -568,13 +687,13 @@ export default {
     // the short negative cache, so the day appears as soon as Wikipedia
     // publishes it and crawlers/SW keep treating it as missing.
     const missIso = "iso" in route ? route.iso : todayIso;
-    return noNewsResponse(missIso, todayIso, url.origin, request.method);
+    return noNewsResponse(missIso, todayIso, url.origin, request.method, request.headers.get("if-none-match"));
   },
 
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       pollInvalidator(env, ctx)
-        .then((r) => { if (r.changed > 0) console.log(JSON.stringify(r)); })
+        .then((r) => { if (r.changed > 0 || r.degraded) console.log(JSON.stringify(r)); })
         .catch((e) => console.error("scheduled job failed", event.cron, String(e).slice(0, 500))),
     );
   },

@@ -21,37 +21,85 @@
 // endpoints; uploads without it would drop the existing secret): from
 // ADMIN_TOKEN env, else Keychain item `wikinews-admin-token`.
 // Usage: ADMIN_TOKEN=... CLOUDFLARE_API_TOKEN=... node scripts/deploy.mjs [--dry-run]
+// Flags: --allow-dirty (deploy uncommitted tree, annotated "-dirty"),
+// --force-purge (purge edge cache even if render version unchanged),
+// --allow-stale (exit 0 even if post-deploy purge fails; version is live),
+// --rollback <versionId> (redeploy a previous Worker version, then purge).
+// Post-upload edge purge runs unless the live /sw.js render version already
+// matches the new bundle (output unchanged); purge failure exits nonzero
+// unless --allow-stale. Previous version id is printed before upload.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const workerDir = join(root, "worker");
-const dryRun = process.argv.includes("--dry-run");
+const argv = process.argv.slice(2);
+const dryRun = argv.includes("--dry-run");
+const allowDirty = argv.includes("--allow-dirty");
+const forcePurge = argv.includes("--force-purge");
+const allowStale = argv.includes("--allow-stale");
+const rollbackIdx = argv.indexOf("--rollback");
+const rollbackId = rollbackIdx >= 0 ? argv[rollbackIdx + 1] : null;
+if (rollbackIdx >= 0 && !rollbackId) throw new Error("--rollback requires a version id");
 
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 const gitSha = git("rev-parse", "HEAD");
 const gitSubject = git("log", "-1", "--pretty=%s");
+const dirty = git("status", "--porcelain").length > 0;
+if (dirty && !allowDirty && !dryRun) {
+  throw new Error("working tree is dirty: commit/stash first, or pass --allow-dirty (deploy would be annotated with the wrong commit otherwise)");
+}
 
 const config = JSON.parse(readFileSync(join(workerDir, "wrangler.jsonc"), "utf8"));
 const kvId = config.kv_namespaces?.find((n) => n.binding === "KV")?.id;
 if (!kvId) throw new Error("KV binding not found in worker/wrangler.jsonc");
 
-const tmpBundle = join(tmpdir(), `wikinews-bundle-${process.pid}.mjs`);
-execFileSync(
-  "npx",
-  ["-y", "esbuild", "src/index.ts", "--bundle", "--format=esm", "--target=es2022", `--outfile=${tmpBundle}`],
-  { cwd: workerDir, stdio: "inherit" },
-);
-const code = readFileSync(tmpBundle, "utf8");
-unlinkSync(tmpBundle);
+// Bundle with the locally pinned esbuild (worker/package.json devDep) —
+// never `npx -y` (fetches latest arbitrary code with deploy secrets in env).
+let code = "";
+let renderVersion = null;
+if (!rollbackId) {
+  const esbuildBin = join(workerDir, "node_modules", ".bin", "esbuild");
+  if (!existsSync(esbuildBin)) {
+    throw new Error(`esbuild not found at ${esbuildBin}: run 'npm ci' in worker/ first`);
+  }
+  const tmpDir = mkdtempSync(join(tmpdir(), "wikinews-deploy-"));
+  try {
+    execFileSync(
+      esbuildBin,
+      ["src/index.ts", "--bundle", "--format=esm", "--target=es2022", `--outfile=${join(tmpDir, "bundle.mjs")}`],
+      { cwd: workerDir, stdio: "inherit" },
+    );
+    const bundlePath = join(tmpDir, "bundle.mjs");
+    code = readFileSync(bundlePath, "utf8");
+    // The hex version is computed at runtime (FNV over sources), so it does
+    // not exist as a literal in the bundle. Import a throwaway copy with an
+    // appended export of SW_CACHE (the deployed `code` is untouched — and
+    // must stay export-free: workerd rejects non-handler entry exports).
+    // Any failure falls back to null, which forces the purge (safe).
+    try {
+      const { pathToFileURL } = await import("node:url");
+      const extractPath = join(tmpDir, "bundle-extract.mjs");
+      writeFileSync(extractPath, `${code}\nexport const __wikinewsRenderVersion = SW_CACHE.slice("wikinews-v".length);\n`);
+      const mod = await import(pathToFileURL(extractPath).href);
+      renderVersion = typeof mod.__wikinewsRenderVersion === "string" && /^[0-9a-f]+$/.test(mod.__wikinewsRenderVersion)
+        ? mod.__wikinewsRenderVersion
+        : null;
+    } catch {
+      renderVersion = null;
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 const annotations = {
   "workers/commit_sha": gitSha,
-  "workers/message": `git ${gitSha.slice(0, 9)} ${gitSubject}`.slice(0, 1000),
+  "workers/message": `git ${gitSha.slice(0, 9)} ${gitSubject}${dirty ? " (dirty)" : ""}`.slice(0, 1000),
 };
 
 function keychainValue(name) {
@@ -89,6 +137,9 @@ if (dryRun) {
     bundleBytes: code.length,
     gitSha,
     gitSubject,
+    dirty,
+    renderVersion,
+    ...(rollbackId ? { rollback: { strategy: "percentage", versions: [{ version_id: rollbackId, percentage: 100 }] } } : {}),
     metadata: { ...metadata, bindings: metadata.bindings.map((b) => ({ ...b, text: b.text ? "***" : undefined })) },
   }, null, 2));
   process.exit(0);
@@ -104,6 +155,7 @@ const api = async (method, path, body) => {
     method,
     headers: { Authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(30_000),
   });
   const data = await resp.json();
   if (!resp.ok || !data.success) {
@@ -111,6 +163,30 @@ const api = async (method, path, body) => {
   }
   return data.result;
 };
+
+/** Purge the wikinews edge tag via the Worker's own endpoint (fetch-context
+ * purge evicts globally). Retried once; returns true only on HTTP ok. */
+async function purgeWithRetry() {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const purgeResp = await fetch("https://wikinews.ford-red.workers.dev/__admin/purge", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(30_000),
+      });
+      const text = await purgeResp.text();
+      if (purgeResp.ok) {
+        console.log(`edge cache purge: HTTP ${purgeResp.status} ${text}`);
+        return true;
+      }
+      console.error(`edge cache purge attempt ${attempt} failed: HTTP ${purgeResp.status} ${text.slice(0, 200)}`);
+    } catch (e) {
+      console.error(`edge cache purge attempt ${attempt} failed: ${String(e).slice(0, 200)}`);
+    }
+  }
+  return false;
+}
 
 let accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
 if (!accountId) {
@@ -121,23 +197,65 @@ if (!accountId) {
   accountId = accounts[0].id;
 }
 
+// Rollback mode: redeploy a previous version at 100%, then purge.
+if (rollbackId) {
+  await api("PUT", `/accounts/${accountId}/workers/scripts/wikinews/deployments`, {
+    strategy: "percentage",
+    versions: [{ version_id: rollbackId, percentage: 100 }],
+  });
+  console.log(`rolled back to version ${rollbackId}`);
+  if (!(await purgeWithRetry()) && !allowStale) {
+    console.error("rollback live but edge purge failed; manual purge may be needed");
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+// Record previous version (rollback target) and live render version before
+// upload; both best-effort so a lookup failure never blocks the deploy.
+let previousVersionId = null;
+try {
+  const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
+  previousVersionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? null;
+} catch (e) {
+  console.error(`previous-version lookup failed (continuing): ${String(e).slice(0, 200)}`);
+}
+console.log(`previous version: ${previousVersionId ?? "(unknown)"}`);
+let liveRenderVersion = null;
+try {
+  const swResp = await fetch("https://wikinews.ford-red.workers.dev/sw.js", { signal: AbortSignal.timeout(15_000) });
+  liveRenderVersion = (await swResp.text()).match(/const CACHE = "wikinews-v([0-9a-f]+)"/)?.[1] ?? null;
+} catch (e) {
+  console.error(`live /sw.js lookup failed (will purge): ${String(e).slice(0, 200)}`);
+}
+const needsPurge = forcePurge || !liveRenderVersion || !renderVersion || liveRenderVersion !== renderVersion;
+
 const form = new FormData();
 form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
 form.append("worker.mjs", new Blob([code], { type: "application/javascript+module" }), "worker.mjs");
 
 const resp = await fetch(
   `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/scripts/wikinews`,
-  { method: "PUT", headers: { Authorization: `Bearer ${token}` }, body: form },
+  { method: "PUT", headers: { Authorization: `Bearer ${token}` }, body: form, signal: AbortSignal.timeout(120_000) },
 );
 const data = await resp.json();
 if (!resp.ok || !data.success) {
   throw new Error(`upload failed: ${JSON.stringify(data.errors ?? data).slice(0, 500)}`);
 }
+let versionId = data.result?.id ?? null;
+try {
+  const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
+  versionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? versionId;
+} catch (e) {
+  console.error(`deployments lookup failed (continuing): ${String(e).slice(0, 200)}`);
+}
+console.log(`deployed version ${versionId} for git ${gitSha.slice(0, 9)} (${gitSubject}${dirty ? ", dirty" : ""})`);
 // Script-settings are not part of the upload metadata: an API upload without
 // them resets settings such as observability to defaults (observed live
 // 2026-12-25: observability/traces turned off by annotated script deploys).
-// Re-apply the config-declared settings after every upload.
-{
+// Re-apply after every upload, but a settings failure must never skip the
+// cache purge below (previous behaviour skipped it and still exited 0).
+try {
   await api("PATCH", `/accounts/${accountId}/workers/scripts/wikinews/script-settings`, {
     observability: {
       enabled: true,
@@ -146,20 +264,16 @@ if (!resp.ok || !data.success) {
     },
   });
   console.log("observability + issues settings applied");
-}
-const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
-const versionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? data.result?.id;
-console.log(`deployed version ${versionId} for git ${gitSha.slice(0, 9)} (${gitSubject})`);
-// Cross-version Workers Caching serves old shells until TTL after a deploy;
-// purge the wikinews tag via the Worker's own endpoint (fetch-context purge
-// evicts, unlike the scheduled-handler purge). Non-fatal: version is live.
-try {
-  const purgeResp = await fetch("https://wikinews.ford-red.workers.dev/__admin/purge", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
-    body: "{}",
-  });
-  console.log(`edge cache purge: HTTP ${purgeResp.status} ${await purgeResp.text()}`);
 } catch (e) {
-  console.error(`edge cache purge failed (manual purge may be needed): ${String(e).slice(0, 200)}`);
+  console.error(`script-settings reapply failed (continuing to purge): ${String(e).slice(0, 300)}`);
+}
+// Cross-version caching serves old shells until TTL after an output-changing
+// deploy; purge unless the render version is unchanged (output identical,
+// cache stays warm). --force-purge overrides. Purge failure = nonzero exit
+// (version is live) unless --allow-stale.
+if (!needsPurge) {
+  console.log(`render version unchanged (${renderVersion}); skipping edge purge (use --force-purge to flush)`);
+} else if (!(await purgeWithRetry())) {
+  console.error("edge cache purge failed after deploy; manual purge may be needed");
+  if (!allowStale) process.exit(1);
 }

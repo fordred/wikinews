@@ -6,9 +6,8 @@
 // RecentChanges feed. KV holds only a tiny revid registry (rev:<iso>),
 // written by the poller when a revid actually changes.
 
-import { filterDayChanges, type RcEvent } from "./render.js";
+import { filterDayChanges, isDeleteEvent, type RcEvent } from "./render.js";
 import { isoForDate, isoFromTitle, slugForIso, titleForDate } from "./dates.js";
-import { buildSitemap } from "./archive.js";
 import type { Env } from "./env.js";
 
 const API = "https://en.wikipedia.org/w/api.php";
@@ -33,11 +32,56 @@ function retryPause(): Promise<void> {
 interface WikiPage {
   title: string;
   missing?: boolean;
-  revisions?: { revid: number; timestamp?: string; slots?: { main: { content: string } } }[];
+  revisions?: { revid: number; size?: number; timestamp?: string; slots?: { main: { content: string } } }[];
 }
 interface WikiResp {
   query?: { pages?: WikiPage[]; recentchanges?: RcEvent[] };
   continue?: { rccontinue?: string };
+  // MediaWiki returns HTTP 200 with an error object for API-level failures
+  // (bad params, maxlag, ratelimited); must not be read as "no data".
+  error?: { code?: string; info?: string };
+}
+
+/** Hard cap on one upstream JSON body, enforced while streaming so an
+ * oversized / hostile response never buffers unboundedly in memory. The
+ * 100k-char wikitext guard in fetchContent applies after parse; this cap
+ * (well above any legitimate day-page response) backstops it. */
+const MAX_JSON_BYTES = 1_000_000;
+
+class OversizedResponseError extends Error {
+  constructor(bytes: number) {
+    super(`upstream JSON exceeded ${MAX_JSON_BYTES} byte cap (>${bytes})`);
+    this.name = "OversizedResponseError";
+  }
+}
+
+/** Read a response body under a byte cap, then JSON-parse it. */
+async function readJsonCapped(resp: Response): Promise<WikiResp> {
+  const declared = Number(resp.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
+    throw new OversizedResponseError(declared);
+  }
+  if (!resp.body) return (await resp.json()) as WikiResp;
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > MAX_JSON_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new OversizedResponseError(total);
+    }
+    chunks.push(value);
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    buf.set(c, off);
+    off += c.length;
+  }
+  return JSON.parse(new TextDecoder().decode(buf)) as WikiResp;
 }
 
 async function apiJson(params: string): Promise<WikiResp> {
@@ -59,7 +103,21 @@ async function apiJson(params: string): Promise<WikiResp> {
         retryable = false;
         throw new Error(`Wikipedia API ${resp.status} for ${params.slice(0, 60)}`);
       }
-      return (await resp.json()) as WikiResp;
+      // Parse errors are not retryable: refetching a malformed body just
+      // doubles upstream bytes. Only network/timeout/429/503 retry.
+      let data: WikiResp;
+      try {
+        data = await readJsonCapped(resp);
+      } catch (e) {
+        retryable = false;
+        throw e;
+      }
+      if (data.error) {
+        const code = data.error.code ?? "unknown";
+        retryable = code === "maxlag" || code === "ratelimited";
+        throw new Error(`Wikipedia API error ${code} for ${params.slice(0, 60)}`);
+      }
+      return data;
     } catch (e) {
       if (!retryable || attempt === 1) throw e;
       await retryPause();
@@ -68,13 +126,29 @@ async function apiJson(params: string): Promise<WikiResp> {
   throw new Error("unreachable");
 }
 
-/** Latest revid for one day title, or null if the page does not exist. */
-export async function revidOnly(title: string): Promise<number | null> {
+export interface RevInfo {
+  revid: number;
+  /** Latest revision wikitext size in bytes when requested; undefined
+   * when the API omits it. Lets callers skip content fetches for empty
+   * day shells (a bare {{Current events}} template, a few dozen bytes)
+   * and answer HEAD definitively for real (multi-KB) pages. */
+  size?: number;
+}
+
+/** Latest revid (+ size) for one day title, or null if it does not exist. */
+export async function revidAndSize(title: string): Promise<RevInfo | null> {
   const data = await apiJson(
-    `action=query&prop=revisions&rvslots=main&rvprop=ids&titles=${encodeURIComponent(title)}`,
+    `action=query&prop=revisions&rvslots=main&rvprop=ids%7Csize&titles=${encodeURIComponent(title)}`,
   );
   const page = data.query?.pages?.[0];
-  return page?.revisions?.[0]?.revid ?? null;
+  const rev = page?.revisions?.[0];
+  if (!rev) return null;
+  return { revid: rev.revid, size: rev.size };
+}
+
+/** Latest revid for one day title, or null if the page does not exist. */
+export async function revidOnly(title: string): Promise<number | null> {
+  return (await revidAndSize(title))?.revid ?? null;
 }
 
 /** Wikitext exceeded the size guard. Distinct from "page does not exist":
@@ -116,18 +190,66 @@ export function textLength(html: string): number {
   return n;
 }
 
-async function latestRevids(titles: string[]): Promise<Map<string, number | null>> {
-  const map = new Map<string, number | null>();
-  for (let i = 0; i < titles.length; i += 50) {
-    const chunk = titles.slice(i, i + 50);
-    const data = await apiJson(
-      `action=query&prop=revisions&rvslots=main&rvprop=ids&titles=${encodeURIComponent(chunk.join("|"))}`,
+interface PollUpstream {
+  latest: Map<string, number | null>;
+  events: RcEvent[];
+  /** First (merged forced+RC) page succeeded — forced revids are usable. */
+  firstPageOk: boolean;
+  /** Upstream error text (first page or a later RC page), else null. */
+  error: string | null;
+}
+
+/** One merged API request covers the forced today/yesterday revid check
+ * (prop=revisions&titles=…) and the first RecentChanges page
+ * (list=recentchanges): 1 call/min base instead of 2, i.e. 1,440/day.
+ * RC paginates with rccontinue (newer-first, oldest in window first) up
+ * to 5 pages total; a page-2+ failure keeps page-1 data and is reported
+ * via `error` rather than discarding the whole poll. */
+async function pollUpstream(now: Date): Promise<PollUpstream> {
+  const latest = new Map<string, number | null>();
+  const events: RcEvent[] = [];
+  const forceTitles = [titleForDate(now), titleForDate(new Date(now.getTime() - 86_400_000))];
+  const rcstart = new Date(now.getTime() - 10 * 60_000).toISOString().replace(/\.\d+Z$/, "Z");
+  const rcParams =
+    `list=recentchanges&rcnamespace=100&rcstart=${encodeURIComponent(rcstart)}` +
+    `&rcdir=newer&rclimit=500&rcprop=title%7Ctimestamp%7Cids%7Cloginfo`;
+  let firstPageOk = false;
+  let error: string | null = null;
+  try {
+    const first = await apiJson(
+      `action=query&prop=revisions&rvslots=main&rvprop=ids&titles=${encodeURIComponent(forceTitles.join("|"))}&${rcParams}`,
     );
-    for (const page of data.query?.pages ?? []) {
-      map.set(page.title, page.revisions?.[0]?.revid ?? null);
+    firstPageOk = true;
+    for (const page of first.query?.pages ?? []) {
+      latest.set(page.title, page.revisions?.[0]?.revid ?? null);
     }
+    events.push(...(first.query?.recentchanges ?? []));
+    let rccontinue = first.continue?.rccontinue;
+    for (let page = 1; page < 5 && rccontinue; page++) {
+      const rc = await apiJson(`action=query&${rcParams}&rccontinue=${encodeURIComponent(rccontinue)}`);
+      const batch = rc.query?.recentchanges ?? [];
+      events.push(...batch);
+      rccontinue = rc.continue?.rccontinue;
+      if (batch.length === 0) break;
+    }
+  } catch (e) {
+    error = String(e).slice(0, 200);
+    console.error("poll: upstream failed", error);
   }
-  return map;
+  return { latest, events, firstPageOk, error };
+}
+
+/** Discard a response body by streaming it (no full-buffer decode). */
+async function drainResponse(r: Response): Promise<void> {
+  try {
+    await r.body?.pipeTo(new WritableStream<Uint8Array>({ write() {} }));
+  } catch { /* body discarded; status already captured */ }
+}
+
+function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
 }
 
 type CacheCtx = ExecutionContext & {
@@ -176,6 +298,15 @@ export interface PollResult {
   changed: number;
   purgedTags: number;
   warmed: number;
+  /** Merged first page (forced revids + RC page 1) succeeded. */
+  forcedOk: boolean;
+  /** Full RC pagination completed without error. */
+  rcOk: boolean;
+  rcError: string | null;
+  /** UTC day rolled over since the last recorded poll day. */
+  rollover: boolean;
+  /** Any upstream/purge/KV degradation this poll. */
+  degraded: boolean;
 }
 
 /** Every-minute poll: detect Wikipedia edits, invalidate affected cache tags. */
@@ -183,52 +314,51 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   const now = new Date();
   const todayIso = isoForDate(now);
   const yesterdayIso = isoForDate(new Date(now.getTime() - 86_400_000));
-  const latest = new Map<string, number | null>();
-  const force = [titleForDate(now), titleForDate(new Date(now.getTime() - 86_400_000))];
-  for (const [t, r] of await latestRevids(force)) latest.set(t, r);
+  const { latest, events, firstPageOk, error: upstreamError } = await pollUpstream(now);
+  const rcOk = upstreamError === null;
+  const rcCount = events.length;
+  for (const [title, e] of filterDayChanges(events)) {
+    // Real delete/move rows arrive as type:"log" + logtype (see render.ts);
+    // legacy synthetic type:"delete" is also accepted.
+    if (isDeleteEvent(e)) latest.set(title, null);
+    else if (!latest.has(title) || (e.revid ?? 0) > (latest.get(title) ?? 0)) latest.set(title, e.revid ?? null);
+  }
 
-  let rcCount = 0;
+  // Previous poll state: heartbeat due + UTC-day rollover detection.
+  // Archive/sitemap bodies depend only on todayIso, so they must be
+  // purged once at rollover — not on every today-page edit (previous
+  // behaviour evicted all archive/sitemap entries per edit).
+  let heartbeatDue = true;
+  let rollover = true;
   try {
-    const rcstart = new Date(now.getTime() - 10 * 60_000).toISOString().replace(/\.\d+Z$/, "Z");
-    // Paginate with rccontinue: one 500-event page over the whole Portal
-    // namespace can truncate the 10-min window (rcdir=newer returns the
-    // oldest first), permanently dropping historical-day edits behind
-    // the cut. Cap at 5 pages (2,500 events / 5 subrequests); sustained
-    // volume beyond that still leaves today/yesterday covered by the
-    // forced revid check above.
-    const events: RcEvent[] = [];
-    let rccontinue: string | undefined;
-    for (let page = 0; page < 5; page++) {
-      const cont = rccontinue ? `&rccontinue=${encodeURIComponent(rccontinue)}` : "";
-      const rc = await apiJson(
-        `action=query&list=recentchanges&rcnamespace=100&rcstart=${encodeURIComponent(rcstart)}${cont}&rcdir=newer&rclimit=500&rcprop=title%7Ctimestamp%7Cids%7Ctype`,
-      );
-      const batch = rc.query?.recentchanges ?? [];
-      events.push(...batch);
-      rccontinue = rc.continue?.rccontinue;
-      if (!rccontinue || batch.length === 0) break;
-    }
-    rcCount = events.length;
-    for (const [title, e] of filterDayChanges(events)) {
-      if (e.type === "delete") latest.set(title, null);
-      else if (!latest.has(title) || (e.revid ?? 0) > (latest.get(title) ?? 0)) latest.set(title, e.revid ?? null);
-    }
+    const raw = await env.KV.get("meta:lastpoll");
+    const parsed = raw ? (JSON.parse(raw) as { at?: unknown; day?: unknown }) : null;
+    const atMs = typeof parsed?.at === "string" ? Date.parse(parsed.at) : Number.NaN;
+    heartbeatDue = !Number.isFinite(atMs) || Date.now() - atMs >= LASTPOLL_HEARTBEAT_MS;
+    rollover = parsed?.day !== todayIso;
   } catch (e) {
-    console.error("poll: recentchanges failed", String(e).slice(0, 200));
+    console.error("lastpoll read failed", String(e).slice(0, 200));
   }
 
   const tags: string[] = [];
+  if (rollover) tags.push("archive", "sitemap");
   const warmIsos: string[] = [];
   // Registry writes are deferred until the purge below succeeds: writing
   // first would make a failed purge unretryable (the next poll would see
   // reg === revid and skip). Purge-then-write may re-purge once if a KV
   // write fails after a successful purge — harmless.
   const pending: { iso: string; revid: number | null }[] = [];
-  let sitemapDirty = false;
+  // Prefetch registry revids concurrently (one KV read per distinct day).
+  const regs = new Map<string, number | null>();
+  await Promise.all(
+    [...new Set([...latest.keys()].map((t) => isoFromTitle(t)).filter((v): v is string => v !== null))].map(
+      async (iso) => { regs.set(iso, await getRegistryRev(env, iso)); },
+    ),
+  );
   for (const [title, revid] of latest) {
     const iso = isoFromTitle(title);
     if (!iso) continue;
-    const reg = await getRegistryRev(env, iso);
+    const reg = regs.get(iso) ?? null;
     if (revid === null) {
       if (reg !== null) {
         pending.push({ iso, revid: null });
@@ -243,10 +373,6 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         tags.push("current");
         warmIsos.push(iso);
       }
-      if (iso === todayIso) {
-        tags.push("archive", "sitemap");
-        sitemapDirty = true;
-      }
     }
   }
   const changed = pending.length;
@@ -259,24 +385,43 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
     // go through the SELF service binding: a same-zone global fetch() to
     // our workers.dev URL is edge-404'd and never invokes the handler
     // (observed live 2026-12-26, Issues fingerprint a156ba1c).
+    // Tags are chunked (50/call): the admin endpoint caps at 100, and a
+    // silent truncation there must never let the registry advance past
+    // tags that were never purged.
     let purgedViaEndpoint = false;
     const token = env.ADMIN_TOKEN ?? "";
     if (token) {
-      try {
-        const r = await selfFetch(env, `${SITE_ORIGIN}/__admin/purge`, {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "user-agent": UA },
-          body: JSON.stringify({ tags: uniqueTags }),
-        });
-        await r.text();
-        purgedViaEndpoint = r.ok;
-        if (!r.ok) console.error("purge endpoint failed", r.status);
-      } catch (e) {
-        console.error("purge endpoint failed", String(e).slice(0, 200));
+      purgedViaEndpoint = true;
+      for (const chunkTags of chunks(uniqueTags, 50)) {
+        try {
+          const r = await selfFetch(env, `${SITE_ORIGIN}/__admin/purge`, {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "user-agent": UA },
+            body: JSON.stringify({ tags: chunkTags }),
+          });
+          await drainResponse(r);
+          if (!r.ok) {
+            purgedViaEndpoint = false;
+            console.error("purge endpoint failed", r.status);
+            break;
+          }
+        } catch (e) {
+          purgedViaEndpoint = false;
+          console.error("purge endpoint failed", String(e).slice(0, 200));
+          break;
+        }
       }
     }
     let fallbackOk = false;
-    if (!purgedViaEndpoint) fallbackOk = await purgeTags(ctx, uniqueTags);
+    if (!purgedViaEndpoint) {
+      fallbackOk = true;
+      for (const chunkTags of chunks(uniqueTags, 50)) {
+        if (!(await purgeTags(ctx, chunkTags))) {
+          fallbackOk = false;
+          break;
+        }
+      }
+    }
     // Advance the registry only on a purge that actually evicts globally:
     // endpoint success, or the ctx.cache fallback when no token is set
     // (with a token set but the endpoint down, the local-PoP-only fallback
@@ -285,34 +430,45 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   }
   if (!purgedOk) {
     console.error("purge failed; revid registry not updated, will retry next poll", uniqueTags);
-  } else {
+  }
+  // Registry writes are individually guarded: a KV quota/transient failure
+  // is recorded as degraded state, not a rejected poll after a successful
+  // purge. Revid is also stored as KV metadata so /__admin/status can list
+  // the registry without one read per key.
+  let kvError: string | null = null;
+  if (purgedOk) {
     for (const p of pending) {
-      if (p.revid === null) await env.KV.delete(`rev:${p.iso}`);
-      else await env.KV.put(`rev:${p.iso}`, String(p.revid));
+      try {
+        if (p.revid === null) await env.KV.delete(`rev:${p.iso}`);
+        else await env.KV.put(`rev:${p.iso}`, String(p.revid), { metadata: { revid: p.revid } });
+      } catch (e) {
+        kvError = String(e).slice(0, 200);
+        console.error("registry write failed", p.iso, kvError);
+      }
     }
   }
+  const degraded = upstreamError !== null || !firstPageOk || kvError !== null || (!purgedOk && changed > 0);
   // meta:lastpoll: record applied changes; on quiet polls refresh it at
   // most every LASTPOLL_HEARTBEAT_MS so status shows cron liveness.
-  let heartbeatDue = true;
-  try {
-    const raw = await env.KV.get("meta:lastpoll");
-    const parsed = raw ? (JSON.parse(raw) as { at?: unknown }) : null;
-    const atMs = typeof parsed?.at === "string" ? Date.parse(parsed.at) : Number.NaN;
-    heartbeatDue = !Number.isFinite(atMs) || Date.now() - atMs >= LASTPOLL_HEARTBEAT_MS;
-  } catch (e) {
-    console.error("lastpoll read failed", String(e).slice(0, 200));
-  }
-  if ((purgedOk && changed > 0) || heartbeatDue) {
+  // Carries `day` (rollover detection), rcOk/rcError/forcedOk and kvError
+  // so degraded polls are visible instead of masquerading as healthy.
+  if ((purgedOk && changed > 0) || heartbeatDue || rollover) {
     try {
       await env.KV.put(
         "meta:lastpoll",
         JSON.stringify({
           at: new Date().toISOString(),
+          day: todayIso,
           changed: purgedOk ? changed : 0,
           ...(!purgedOk ? { pendingChanged: changed } : {}),
           checked: latest.size,
           rcEvents: rcCount,
           purgedTags: purgedOk ? uniqueTags.length : 0,
+          forcedOk: firstPageOk,
+          rcOk,
+          ...(upstreamError ? { rcError: upstreamError } : {}),
+          ...(kvError ? { kvError } : {}),
+          ...(rollover ? { rollover: true } : {}),
         }),
       );
     } catch (e) {
@@ -321,25 +477,12 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   }
   // Warm the purged hot pages so the first visitor after an edit hits cache
   // instead of paying the upstream pull. Self-fetch invokes our own fetch
-  // handler, whose response the platform stores.
-  if (sitemapDirty && purgedOk) {
-    try {
-      // Sitemap content depends only on today's date, not the revid: skip
-      // the rebuild (9k-URL string) and the KV writes when this date is
-      // already stored — today's page may change many times a day.
-      // handleSitemap also regenerates lazily on a miss regardless.
-      if ((await env.KV.get("meta:sitemap-date")) !== todayIso) {
-        await env.KV.put("meta:sitemap", buildSitemap(SITE_ORIGIN, todayIso));
-        await env.KV.put("meta:sitemap-date", todayIso);
-      }
-    } catch (e) {
-      console.error("sitemap store failed", String(e).slice(0, 200));
-    }
-  }
+  // handler, whose response the platform stores. The body is streamed to
+  // discard (no full HTML decode in the cron).
   for (const iso of purgedOk ? warmIsos.slice(0, 2) : []) {
     try {
       const r = await selfFetch(env, `${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });
-      await r.text();
+      await drainResponse(r);
       // 404 is expected while today's page is still an empty shell
       // (handler's designed not-found); keep it visible but not an error.
       if (!r.ok) console.warn("warm failed", iso, r.status);
@@ -354,5 +497,10 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
     changed: purgedOk ? changed : 0,
     purgedTags: purgedOk ? uniqueTags.length : 0,
     warmed: purgedOk ? Math.min(warmIsos.length, 2) : 0,
+    forcedOk: firstPageOk,
+    rcOk,
+    rcError: upstreamError,
+    rollover,
+    degraded,
   };
 }

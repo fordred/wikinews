@@ -14,20 +14,29 @@ const wt = (extra = "") =>
 
 class FakeKV {
   map = new Map<string, string>();
+  meta = new Map<string, unknown>();
   puts = 0;
   async get(k: string) {
     return this.map.get(k) ?? null;
   }
-  async put(k: string, v: string) {
+  async put(k: string, v: string, opts?: { metadata?: unknown }) {
     this.puts++;
     this.map.set(k, v);
+    if (opts?.metadata !== undefined) this.meta.set(k, opts.metadata);
   }
   async delete(k: string) {
     this.map.delete(k);
+    this.meta.delete(k);
   }
-  async list(opts: { prefix?: string } = {}) {
+  async list(opts: { prefix?: string; cursor?: string } = {}) {
     const prefix = opts.prefix ?? "";
-    return { keys: [...this.map.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })) };
+    return {
+      keys: [...this.map.keys()]
+        .filter((k) => k.startsWith(prefix))
+        .map((name) => ({ name, metadata: this.meta.get(name) ?? null })),
+      list_complete: true,
+      cursor: undefined as string | undefined,
+    };
   }
 }
 
@@ -64,21 +73,29 @@ function installFetchStub() {
     if (url.includes("wikinews.ford-red.workers.dev")) return new Response("warm-ok");
     const u = new URL(url);
     const p = u.searchParams;
-    if (p.get("list") === "recentchanges") {
-      if (p.has("rccontinue") && rcPage2) return Response.json({ query: { recentchanges: rcPage2 } });
-      return rcPage2
-        ? Response.json({ query: { recentchanges: rcEvents }, continue: { rccontinue: "TOKEN2" } })
-        : Response.json({ query: { recentchanges: rcEvents } });
-    }
     const titles = (p.get("titles") ?? "").split("|").filter(Boolean);
-    const isContent = (p.get("rvprop") ?? "").includes("content");
+    const rvprop = p.get("rvprop") ?? "";
+    const isContent = rvprop.includes("content");
     const pageObjs = titles.map((t) => {
       const pg = pages[t];
       if (!pg) return { title: t, missing: true };
-      return isContent
-        ? { title: t, revisions: [{ revid: pg.revid, timestamp: "2026-01-01T00:00:00Z", slots: { main: { content: pg.content } } }] }
-        : { title: t, revisions: [{ revid: pg.revid }] };
+      if (isContent) {
+        return { title: t, revisions: [{ revid: pg.revid, timestamp: "2026-01-01T00:00:00Z", slots: { main: { content: pg.content } } }] };
+      }
+      const rev: { revid: number; size?: number } = { revid: pg.revid };
+      if (rvprop.includes("size")) rev.size = pg.content.length;
+      return { title: t, revisions: [rev] };
     });
+    if (p.get("list") === "recentchanges") {
+      // Merged poll query carries titles + recentchanges in one response.
+      const query: Record<string, unknown> = {
+        recentchanges: p.has("rccontinue") && rcPage2 ? rcPage2 : rcEvents,
+      };
+      if (titles.length) query.pages = pageObjs;
+      const body: Record<string, unknown> = { query };
+      if (rcPage2 && !p.has("rccontinue")) body.continue = { rccontinue: "TOKEN2" };
+      return Response.json(body);
+    }
     return Response.json({ query: { pages: pageObjs } });
   }) as never;
 }
@@ -132,13 +149,13 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /<link rel="canonical" href="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
       assert.match(body, /<meta property="og:title" content="Wikipedia news — /);
       assert.match(body, /<meta property="og:description" content="News for /);
-      assert.match(res.headers.get("etag") ?? "", /^"\d+-r[0-9a-f]+"$/);
+      assert.match(res.headers.get("etag") ?? "", /^"\d+-\d{4}-\d{2}-\d{2}-r[0-9a-f]+"$/);
       // Derived render version: the SW cache name and the day-page ETag
       // suffix are the same value, so both bust together on output changes.
       const swRes = await worker.fetch(new Request("https://wikinews.ford-red.workers.dev/sw.js"), env(), ctx);
       const version = (await swRes.text()).match(/wikinews-v([0-9a-f]+)/)?.[1];
       assert.ok(version);
-      assert.equal(res.headers.get("etag"), `"200-r${version}"`);
+      assert.equal(res.headers.get("etag"), `"200-${todayIso}-r${version}"`);
     });
 
     await t.test("query strings canonical-redirect without upstream calls", async () => {
@@ -150,6 +167,13 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(res.status, 302);
       assert.equal(res.headers.get("location"), `/${slugForIso(yesterdayIso)}`);
       assert.equal(fetchUrls.length, 0);
+
+      // Scheme-relative open-redirect attempt: leading slashes collapse.
+      const evil = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev//evil.example/?x=1"), env(), ctx,
+      );
+      assert.equal(evil.status, 302);
+      assert.equal(evil.headers.get("location"), "/evil.example/");
     });
 
     await t.test("conditional request uses revid-only check and returns 304", async () => {
@@ -160,7 +184,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`), env(), ctx,
       );
       const etag = first.headers.get("etag") ?? "";
-      assert.match(etag, /^"200-r[0-9a-f]+"$/);
+      assert.match(etag, /^"200-\d{4}-\d{2}-\d{2}-r[0-9a-f]+"$/);
       fetchUrls = [];
       const res = await worker.fetch(
         new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`, {
@@ -187,18 +211,23 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const getReal = await worker.fetch(new Request(day(yesterdayIso)), env(), ctx);
       assert.equal(getReal.status, 200);
       const realEtag = getReal.headers.get("etag") ?? "";
-      assert.match(realEtag, /^"200-r[0-9a-f]+"$/);
+      assert.match(realEtag, /^"200-\d{4}-\d{2}-\d{2}-r[0-9a-f]+"$/);
       const versionSuffix = realEtag.slice('"200-'.length);
 
-      // HEAD on the real page: same ETag, no body, via the content path
-      // (the emptiness guard needs the content, not just the revid).
+      // HEAD on the real page: same ETag, no body. The small fixture is in
+      // the ambiguous size band, so HEAD does ids|size then the content
+      // path (emptiness guard needs content). Large pages skip content
+      // entirely — covered by the dedicated subtest below.
       fetchUrls = [];
       const headReal = await worker.fetch(new Request(day(yesterdayIso), { method: "HEAD" }), env(), ctx);
       assert.equal(headReal.status, 200);
       assert.equal(headReal.headers.get("etag"), realEtag);
       assert.equal(await headReal.text(), "");
-      const headRvprop = new URL(fetchUrls[0].split(" ").slice(1).join(" ")).searchParams.get("rvprop") ?? "";
-      assert.ok(headRvprop.includes("content"), `unexpected revid-only HEAD: ${headRvprop}`);
+      const headRvprops = fetchUrls.map(
+        (u) => new URL(u.split(" ").slice(1).join(" ")).searchParams.get("rvprop") ?? "",
+      );
+      assert.ok(headRvprops.some((r) => r.includes("size")), `HEAD skipped size check: ${headRvprops}`);
+      assert.ok(headRvprops.some((r) => r.includes("content")), `ambiguous HEAD skipped content: ${headRvprops}`);
 
       // HEAD + matching If-None-Match on the real page: 304.
       const head304 = await worker.fetch(
@@ -343,7 +372,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
 
     await t.test("cacheControlFor hot vs historical", () => {
       assert.match(cacheControlFor(todayIso, todayIso), /max-age=30, s-maxage=60/);
-      assert.match(cacheControlFor(yesterdayIso, todayIso), /max-age=30, s-maxage=60/);
+      assert.match(cacheControlFor(yesterdayIso, todayIso), /max-age=300, s-maxage=300, stale-while-revalidate=3600/);
       const older = isoForDate(new Date(dateFromIso(todayIso).getTime() - 2 * 86_400_000));
       assert.match(cacheControlFor(older, todayIso), /max-age=300, s-maxage=3600/);
     });
@@ -476,8 +505,11 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(statusBody.registry[todayIso], 100);
       assert.equal(statusBody.registry[yesterdayIso], 200);
       assert.equal(statusBody.lastPoll.changed, 2);
-      assert.equal(kv.map.get("meta:sitemap-date"), todayIso);
-      assert.ok((kv.map.get("meta:sitemap") ?? "").includes(`/${slugForIso(todayIso)}`));
+      // First poll is a UTC-day rollover: archive/sitemap purged once.
+      assert.ok(tags1.includes("archive"));
+      assert.ok(tags1.includes("sitemap"));
+      // Poller no longer builds/stores the sitemap (streamed lazily).
+      assert.equal(kv.map.has("meta:sitemap"), false);
 
       const purgesAfter1 = purges.length;
       const r2 = await pollInvalidator({ KV: kv } as never, ctx);
@@ -534,27 +566,25 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(selfCalls.some((c) => c.method === "GET" && c.url.includes(slugForIso(yesterdayIso))));
       assert.ok(!fetchUrls.some((u) => u.includes("__admin/purge")));
 
-      // Sitemap already stored for today: a today-only change must not
-      // rebuild or rewrite it (KV puts = registry rev + meta:lastpoll).
+      // A today-only change must not purge archive/sitemap (rollover only)
+      // and must not write any sitemap KV copy (KV puts = rev + lastpoll).
       pages[todayTitle] = { revid: 1000, content: wt("t3") };
       rcEvents = [{ title: todayTitle, type: "edit", revid: 1000, timestamp: "2026-01-01T00:00:00Z" }];
-      const sitemapBefore = kv.map.get("meta:sitemap");
       const putsBefore = kv.puts;
+      purges.length = 0;
       const r7 = await pollInvalidator({ KV: kv } as never, ctx);
       assert.equal(r7.changed, 1);
-      assert.equal(kv.map.get("meta:sitemap"), sitemapBefore);
-      assert.equal(kv.map.get("meta:sitemap-date"), todayIso);
+      assert.ok(!purges.flat().includes("sitemap"));
+      assert.ok(!purges.flat().includes("archive"));
+      assert.equal(kv.map.has("meta:sitemap"), false);
       assert.equal(kv.puts - putsBefore, 2);
 
-      // Stored sitemap missing: the poller rebuilds it for today.
-      kv.map.delete("meta:sitemap");
-      kv.map.delete("meta:sitemap-date");
-      pages[todayTitle] = { revid: 1001, content: wt("t4") };
-      rcEvents = [{ title: todayTitle, type: "edit", revid: 1001, timestamp: "2026-01-01T00:00:00Z" }];
-      const r8 = await pollInvalidator({ KV: kv } as never, ctx);
-      assert.equal(r8.changed, 1);
-      assert.ok((kv.map.get("meta:sitemap") ?? "").includes(`/${slugForIso(todayIso)}`));
-      assert.equal(kv.map.get("meta:sitemap-date"), todayIso);
+      // Sitemap is generated lazily (streamed) by its route, not the poller.
+      const smRes = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/sitemap.xml"), { KV: kv } as never, ctx,
+      );
+      assert.ok((await smRes.text()).includes(`/${slugForIso(todayIso)}`));
+      assert.equal(kv.map.has("meta:sitemap"), false);
     });
 
     await t.test("pollinator retries purge when cache purge fails (registry not advanced)", async () => {
@@ -646,7 +676,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const kv = new FakeKV();
       await kv.put(`rev:${todayIso}`, "100");
       await kv.put(`rev:${yesterdayIso}`, "200");
-      await kv.put("meta:lastpoll", JSON.stringify({ at: new Date(Date.now() - 2 * 3_600_000).toISOString(), changed: 7 }));
+      await kv.put("meta:lastpoll", JSON.stringify({ at: new Date(Date.now() - 2 * 3_600_000).toISOString(), changed: 7, day: todayIso }));
       const { ctx, purges } = fakeCtx();
       const putsBefore = kv.puts;
       const r1 = await pollInvalidator({ KV: kv } as never, ctx);
@@ -730,6 +760,94 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /cache\.delete/);
       assert.match(body, /"navigate"/);
       assert.equal(fetchUrls.length, 0);
+      assert.match(res.headers.get("etag") ?? "", /^"sw-r[0-9a-f]+"$/);
+      const swCond = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/sw.js", {
+          headers: { "If-None-Match": res.headers.get("etag") ?? "" },
+        }),
+        env(), ctx,
+      );
+      assert.equal(swCond.status, 304);
+    });
+
+    await t.test("conditional KV fast path and large-page HEAD skip upstream content", async () => {
+      resetStub();
+      const big = wt("big") + " filler".repeat(300);
+      pages = { [yesterdayTitle]: { revid: 700, content: big } };
+      const kv = new FakeKV();
+      await kv.put(`rev:${yesterdayIso}`, "700");
+      const { ctx } = fakeCtx();
+      const dayUrl = `https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`;
+      const first = await worker.fetch(new Request(dayUrl), { KV: kv } as never, ctx);
+      assert.equal(first.status, 200);
+      const etag = first.headers.get("etag") ?? "";
+
+      // Client revid == registry revid: 304 with zero upstream calls.
+      fetchUrls = [];
+      const cond = await worker.fetch(
+        new Request(dayUrl, { headers: { "If-None-Match": etag } }), { KV: kv } as never, ctx,
+      );
+      assert.equal(cond.status, 304);
+      assert.equal(fetchUrls.length, 0);
+
+      // Large-page HEAD: ids|size only, no content fetch, same ETag.
+      fetchUrls = [];
+      const head = await worker.fetch(new Request(dayUrl, { method: "HEAD" }), { KV: kv } as never, ctx);
+      assert.equal(head.status, 200);
+      assert.equal(head.headers.get("etag"), etag);
+      assert.equal(fetchUrls.length, 1);
+      const rvprop = new URL(fetchUrls[0].split(" ").slice(1).join(" ")).searchParams.get("rvprop") ?? "";
+      assert.ok(rvprop.includes("size") && !rvprop.includes("content"), rvprop);
+    });
+
+    await t.test("admin validation, no-store, and status KV failure", async () => {
+      resetStub();
+      const authedEnv = { KV: new FakeKV(), ADMIN_TOKEN: "test-token" } as never;
+      const { ctx, purges } = fakeCtx();
+      const post = (body: unknown) => worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
+          method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        authedEnv, ctx,
+      );
+      // tags + days union.
+      const union = await post({ tags: ["current"], days: [yesterdayIso] });
+      assert.equal(union.status, 200);
+      assert.equal(union.headers.get("cache-control"), "no-store");
+      assert.deepEqual(purges[purges.length - 1], ["current", `day-${yesterdayIso}`]);
+      // Invalid day / tag / foreign URL each 400, nothing purged.
+      const purgesBefore = purges.length;
+      for (const bad of [{ days: ["2026-02-30"] }, { tags: ["BAD TAG"] }, { urls: ["https://evil.example/x"] }, { urls: ["//evil.example/x"] }]) {
+        const res = await post(bad);
+        assert.equal(res.status, 400, JSON.stringify(bad));
+      }
+      assert.equal(purges.length, purgesBefore);
+
+      // Status: KV list failure is 503, not healthy empty registry.
+      const badKv = {
+        list: async () => { throw new Error("kv down"); },
+        get: async () => null,
+        put: async () => {},
+        delete: async () => {},
+      };
+      const st = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+          headers: { authorization: "Bearer test-token" },
+        }),
+        { KV: badKv, ADMIN_TOKEN: "test-token" } as never, ctx,
+      );
+      assert.equal(st.status, 503);
+      assert.equal(st.headers.get("cache-control"), "no-store");
+      // HEAD status: headers only, empty body.
+      const stHead = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+          method: "HEAD", headers: { authorization: "Bearer test-token" },
+        }),
+        authedEnv, ctx,
+      );
+      assert.equal(stHead.status, 200);
+      assert.equal(await stHead.text(), "");
     });
 
     await t.test("unknown paths 404 bare without upstream calls", async () => {
@@ -770,13 +888,15 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(cond.status, 304);
       assert.equal(fetchUrls.length, 0);
 
+      // Streamed generation: no KV copy is read or written.
       const kv2 = new FakeKV();
       await kv2.put("meta:sitemap", "CUSTOMXML");
-      await kv2.put("meta:sitemap-date", todayIso);
       const sm2 = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/sitemap.xml"), { KV: kv2 } as never, ctx,
       );
-      assert.equal(await sm2.text(), "CUSTOMXML");
+      const body2 = await sm2.text();
+      assert.notEqual(body2, "CUSTOMXML");
+      assert.match(body2, /<loc>https:\/\/wikinews\.ford-red\.workers\.dev\/020101<\/loc>/);
     });
   } finally {
     globalThis.fetch = realFetch;

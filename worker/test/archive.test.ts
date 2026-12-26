@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  archiveIndexBody, archiveMonthBody, archiveYearBody, parseArchiveRoute,
+  archiveIndexBody, archiveMonthBody, archiveYearBody, buildSitemap, parseArchiveRoute, sitemapStream,
 } from "../src/archive.js";
 
 const TODAY = "2026-12-25";
@@ -36,6 +36,11 @@ test("year page trims future months for the current year", () => {
   assert.ok(!body.includes("/archive/2026-04"));
   const full = archiveYearBody(2025, "2026-03-15");
   assert.match(full, /href="\/archive\/2025-12"/);
+});
+
+test("streamed sitemap is byte-identical to buildSitemap", async () => {
+  const streamed = await new Response(sitemapStream("https://example.test", TODAY)).text();
+  assert.equal(streamed, buildSitemap("https://example.test", TODAY));
 });
 
 test("month page lists days up to today for the current month, full month otherwise", () => {

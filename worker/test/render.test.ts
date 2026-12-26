@@ -1,14 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { renderWikitext, filterDayChanges, stripTemplates } from "../src/render.js";
 import {
   allDayIsos, isoFromTitle, parseRoute, slugForIso, titleForDate,
 } from "../src/dates.js";
 
-const days = JSON.parse(readFileSync(new URL("fixtures/days.json", import.meta.url), "utf8"));
-const rcLarge = JSON.parse(readFileSync(new URL("fixtures/rc-large.json", import.meta.url), "utf8"));
+const here = dirname(fileURLToPath(import.meta.url));
+const days = JSON.parse(readFileSync(join(here, "fixtures/days.json"), "utf8"));
+const rcLarge = JSON.parse(readFileSync(join(here, "fixtures/rc-large.json"), "utf8"));
 const contentOf = (suffix: string): string =>
   days.query.pages.find((p: { title: string }) => p.title.endsWith(suffix)).revisions[0].slots.main.content;
 
@@ -40,10 +43,29 @@ test("repeated source links get story-context aria-labels", () => {
 test("source-link context does not split after abbreviations", () => {
   const html = renderWikitext(
     "'''News'''\n" +
-    "* The U.S. Navy says a tanker was attacked in the Strait of Hormuz today. [https://example.com/a (Reuters)]\n",
+    "* The U.S. Navy says a tanker was attacked in the Strait of Hormuz today. [https://example.com/a (Reuters)]\n" +
+    "* Markets rose after the announcement on Tuesday afternoon. [https://example.com/b (Reuters)]\n",
   );
   const label = html.match(/aria-label="([^"]+)"/)?.[1] ?? "";
   assert.match(label, /^\(Reuters\) — The U\.S\. Navy says a tanker was attacked/);
+});
+
+test("unique source labels get no aria-label context (packet saving)", () => {
+  const html = renderWikitext(
+    "'''News'''\n" +
+    "* The U.S. Navy says a tanker was attacked in the Strait of Hormuz today. [https://example.com/a (Reuters)]\n",
+  );
+  assert.ok(!html.includes("aria-label"));
+});
+
+test("filterDayChanges: real log delete beats earlier edit; log move accepted", () => {
+  const map = filterDayChanges([
+    { title: "Portal:Current events/2026 December 24", type: "edit", revid: 50, timestamp: "2026-12-26T00:00:00Z" },
+    { title: "Portal:Current events/2026 December 24", type: "log", logtype: "delete", logaction: "delete", revid: 0, timestamp: "2026-12-26T00:05:00Z" },
+    { title: "Portal:Current events/2026 December 25", type: "log", logtype: "move", revid: 0, timestamp: "2026-12-26T00:06:00Z" },
+  ]);
+  assert.equal(map.get("Portal:Current events/2026 December 24")?.logtype, "delete");
+  assert.equal(map.get("Portal:Current events/2026 December 25")?.logtype, "move");
 });
 
 test("legacy |content= wrapper (Jan 2025) renders non-empty", () => {
