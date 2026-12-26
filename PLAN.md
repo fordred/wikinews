@@ -223,6 +223,11 @@ skip the packet cost. External links are constrained to http(s).
   `If-None-Match: *` no-304-on-missing fix, pinned canonical origin,
   dead `buildSitemap` removed (oracle moved to tests), watchdog
   rotating historical-day sample.
+- Auto-deploy batch (2026-12-26): `deploy-main` workflow (`workflow_run`
+  after green `worker-ci` on `main`, deployed-commit path filter,
+  `deploy.mjs` unchanged; Workers Builds rejected — no purge/verify,
+  deploys before required checks); `CLOUDFLARE_API_TOKEN` repo secret
+  set from the Keychain item via stdin (value never printed).
 - Interaction batch (2026-12-26): speculation rules (prefetch both nav
   targets, prerender only pre-today; per-page CSP script-src hash
   injected per response — Chrome blocks unhashed speculation JSON, and
@@ -240,7 +245,9 @@ skip the packet cost. External links are constrained to http(s).
   historical sample + lastPoll liveness, heals
   via admin purge; exit 1 when cron stale/degraded even after healing);
   weekly `lighthouse-weekly` (lab CWV/scored-audit regression gate
-  against the live site — no client RUM, by design).
+  against the live site — no client RUM, by design);
+  `deploy-main` (auto-deploy after green `worker-ci` on `main`,
+  worker-path-filtered via the deployed-commit annotation).
 
 ## Deploy notes
 
@@ -248,6 +255,18 @@ Auth is a scoped Cloudflare API token (`wikinews-deploy`: Workers Scripts
 Read+Write, this account only) via `CLOUDFLARE_API_TOKEN` env or the macOS
 Keychain item `wikinews-deploy-token`; wrangler's interactive OAuth login
 is not used (it expired mid-session 2026-12-26 and broke deploys).
+Auto-deploy (`deploy-main` workflow): fires on successful `worker-ci`
+completion for pushes to `main` — never on the push itself, so the
+required checks gate it (Workers Builds was rejected: push-triggered
+`wrangler deploy` has no cache purge or post-deploy verification and
+races CI). It resolves the deployed commit from the live version's
+`workers/commit_sha` annotation and deploys via this same script only
+if `worker/src/**`, `worker/wrangler.jsonc`, `worker/package*.json`,
+or `scripts/deploy.mjs` changed since; an unresolvable deployed
+commit defaults to deploy. Repo secrets: `CLOUDFLARE_API_TOKEN` (same
+scoped token) + `WIKINEWS_ADMIN_TOKEN` (the watchdog's, mapped to
+`ADMIN_TOKEN`); a missing CF secret warns and skips. Manual deploy
+and `--rollback` are unchanged.
 Preferred: `ADMIN_TOKEN=... node scripts/deploy.mjs` — bundles with the
 pinned local esbuild (`npm ci` in `worker/` first; never `npx -y`) into a
 private temp dir, refuses a dirty tree unless `--allow-dirty`, uploads via
