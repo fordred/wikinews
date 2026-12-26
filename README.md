@@ -28,4 +28,4 @@ node scripts/check-sw.mjs                               # optional SW browser e2
 Deploy (preferred): `node scripts/deploy.mjs` from the repo root
 (git-annotated upload, render-version-gated cache purge, previous-version
 rollback via `--rollback <id>`) — see Deploy notes in PLAN.md.
-`npm run deploy` (wrangler) works but skips annotations/purge handling.
+`npm run deploy` delegates to the same script.

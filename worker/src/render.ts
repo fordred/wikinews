@@ -366,6 +366,7 @@ export interface RcEvent {
   title: string;
   type: string;
   revid?: number;
+  rcid?: number;
   timestamp?: string;
   /** Log rows (deletes/moves) arrive as type:"log" — the discriminator is
    * logtype/logaction, not type. Verified against the live API. */
@@ -381,15 +382,30 @@ function isMoveEvent(e: RcEvent): boolean {
   return e.type === "move" || (e.type === "log" && (e.logtype === "move" || e.logaction === "move"));
 }
 
-/** Priority for "which event wins per title": a later delete must beat an
- * earlier edit in the same window even though delete rows carry revid 0,
- * so rank (delete > move > edit/new) compares before revid/timestamp. */
+/** Priority for "which event wins per title" when timestamps tie: a delete
+ * must beat an earlier edit in the same second even though delete rows
+ * carry revid 0, so rank (delete > move > edit/new) is the last tiebreak. */
 function eventRank(e: RcEvent): number {
   return isDeleteEvent(e) ? 2 : isMoveEvent(e) ? 1 : 0;
 }
 
-/** Filter a RecentChanges array to current-events day pages; winning
- * event per title by rank, then revid, then timestamp. */
+/** True when `a` happened after `b`. Chronology wins over rank: a page
+ * deleted and then recreated in the same window must resolve to the
+ * recreation, not the delete (and vice versa). Order: timestamp, then
+ * rcid (global monotonic sequence, breaks same-second ties), then revid,
+ * then rank. Missing fields fall through to the next key, so legacy
+ * payloads without timestamps/rcid still resolve by revid. */
+function isLaterEvent(a: RcEvent, b: RcEvent): boolean {
+  if (a.timestamp && b.timestamp && a.timestamp !== b.timestamp) {
+    return a.timestamp > b.timestamp;
+  }
+  if ((a.rcid ?? 0) !== (b.rcid ?? 0)) return (a.rcid ?? 0) > (b.rcid ?? 0);
+  if ((a.revid ?? 0) !== (b.revid ?? 0)) return (a.revid ?? 0) > (b.revid ?? 0);
+  return eventRank(a) > eventRank(b);
+}
+
+/** Filter a RecentChanges array to current-events day pages; the
+ * chronologically latest event per title wins (see isLaterEvent). */
 export function filterDayChanges(events: RcEvent[]): Map<string, RcEvent> {
   const byTitle = new Map<string, RcEvent>();
   for (const e of events) {
@@ -399,18 +415,7 @@ export function filterDayChanges(events: RcEvent[]): Map<string, RcEvent> {
       (e.type === "log" && (isDeleteEvent(e) || isMoveEvent(e)));
     if (!accepted) continue;
     const prev = byTitle.get(e.title);
-    if (!prev) {
-      byTitle.set(e.title, e);
-      continue;
-    }
-    const rank = eventRank(e) - eventRank(prev);
-    if (rank > 0) byTitle.set(e.title, e);
-    else if (rank === 0) {
-      if ((e.revid ?? 0) > (prev.revid ?? 0)) byTitle.set(e.title, e);
-      else if ((e.revid ?? 0) === (prev.revid ?? 0) && (e.timestamp ?? "") > (prev.timestamp ?? "")) {
-        byTitle.set(e.title, e);
-      }
-    }
+    if (!prev || isLaterEvent(e, prev)) byTitle.set(e.title, e);
   }
   return byTitle;
 }

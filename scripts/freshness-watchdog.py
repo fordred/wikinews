@@ -5,6 +5,9 @@ Backstop only — the Worker's own 1-minute cron is the primary
 invalidator. This catches silent cron/cache failures and additionally
 checks cron liveness via /__admin/status (meta:lastpoll): a dead cron
 with no current-day edits otherwise looks exactly like "no drift".
+Beyond today/yesterday it also samples a rotating slice of historical
+days each run, so long-tail stale pages (missed by the poller's 10-min
+RC window) eventually surface as drift.
 Requires WIKINEWS_ADMIN_TOKEN in the environment to check liveness or
 purge. Exit 0 = healthy or drift healed; 1 = degraded/dead cron (purged
 if token present) or drift without a token; other errors raise.
@@ -12,12 +15,13 @@ if token present) or drift without a token; other errors raise.
 
 import json
 import os
+import random
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 SITE = "https://wikinews.ford-red.workers.dev"
 UA = {"User-Agent": "wikinews-watchdog/1.0 (github actions; ford.red@gmail.com)"}
@@ -28,6 +32,14 @@ MONTHS = (
 # lastpoll heartbeat is written at most every 30 min (ingest.ts), so
 # anything older than 45 min means the cron is not polling.
 STALE_AFTER = timedelta(minutes=45)
+ARCHIVE_START = date(2002, 1, 1)
+# Historical days sampled beyond today/yesterday on each hourly run:
+# 1 uniform over the full archive + 2 uniform over the most recent
+# 730 days (seeded per hour bucket). Recent draws give backfilled /
+# recently-stale pages an expected sampling latency of ~2 weeks and
+# deep-archive pages ~1 year; the poller remains the primary path.
+HISTORICAL_SAMPLE_COUNT = 3
+RECENT_SAMPLE_WINDOW_DAYS = 730
 
 
 def get(url: str, headers: dict | None = None) -> str:
@@ -90,9 +102,32 @@ def slug_for_date(d) -> str:
     return f"{str(d.year)[2:]}{d.month:02d}{d.day:02d}"
 
 
+def sample_historical_dates(now: datetime, count: int = HISTORICAL_SAMPLE_COUNT) -> list[date]:
+    """Deterministic rotating sample of archive days, excluding the
+    today/yesterday pair main() always checks. Seeded by hour bucket so
+    every run within an hour samples identically (idempotent reruns)
+    and each new hour draws fresh days."""
+    end = (now - timedelta(days=2)).date()
+    total = (end - ARCHIVE_START).days + 1
+    if total <= 0 or count <= 0:
+        return []
+    rng = random.Random(int(now.timestamp()) // 3600)
+    picked: set[int] = {rng.randrange(total)}
+    recent_start = max(0, total - RECENT_SAMPLE_WINDOW_DAYS)
+    # Remaining draws come from the recent window; bounded attempts in
+    # case the window is tiny (early archive) and already picked.
+    for _ in range(10 * count):
+        if len(picked) >= min(count, total):
+            break
+        picked.add(rng.randrange(recent_start, total))
+    return sorted(ARCHIVE_START + timedelta(days=i) for i in picked)
+
+
 def fetch_status(token: str) -> dict | None:
     try:
-        body = get(f"{SITE}/__admin/status", headers={"Authorization": f"Bearer {token}"})
+        # Summary mode (default; explicit for intent): liveness only
+        # needs lastPoll, no growing registry listing.
+        body = get(f"{SITE}/__admin/status?summary=1", headers={"Authorization": f"Bearer {token}"})
         parsed = json.loads(body)
         return parsed if isinstance(parsed, dict) else None
     except Exception as e:  # HTTP (incl. 503 KV-down), network, bad JSON
@@ -136,8 +171,8 @@ def decide(has_drift: bool, stale: bool, degraded: bool) -> tuple[bool, int]:
 def main() -> int:
     now = datetime.now(timezone.utc)
     drift: list[str] = []
-    for delta in (0, 1):
-        d = (now - timedelta(days=delta)).date()
+    check_dates = [now.date(), (now - timedelta(days=1)).date(), *sample_historical_dates(now)]
+    for d in check_dates:
         title = title_for_date(d)
         slug = slug_for_date(d)
         live = live_revid(slug)

@@ -32,6 +32,26 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(wd.title_for_date(d2), "Portal:Current events/2002 December 31")
 
 
+class SampleHistoricalDatesTests(unittest.TestCase):
+    def test_count_range_and_exclusions(self):
+        picked = wd.sample_historical_dates(NOW)
+        self.assertEqual(len(picked), 3)
+        self.assertEqual(len(set(picked)), 3)
+        for d in picked:
+            self.assertGreaterEqual(d, wd.ARCHIVE_START)
+            self.assertLessEqual(d, NOW.date() - timedelta(days=2))
+
+    def test_deterministic_within_hour_bucket(self):
+        a = wd.sample_historical_dates(NOW)
+        b = wd.sample_historical_dates(NOW + timedelta(minutes=30))
+        self.assertEqual(a, b)
+
+    def test_count_is_capped_and_zero_ok(self):
+        self.assertEqual(wd.sample_historical_dates(NOW, count=0), [])
+        early = datetime(2002, 1, 3, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(wd.sample_historical_dates(early, count=99), [wd.ARCHIVE_START])
+
+
 class LivenessTests(unittest.TestCase):
     def test_fresh_healthy_poll(self):
         stale, degraded, _ = wd.liveness(status({"at": (NOW - timedelta(minutes=10)).isoformat()}), NOW)

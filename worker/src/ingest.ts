@@ -8,11 +8,10 @@
 
 import { filterDayChanges, isDeleteEvent, type RcEvent } from "./render.js";
 import { isoForDate, isoFromTitle, slugForIso, titleForDate } from "./dates.js";
-import type { Env } from "./env.js";
+import { SITE_ORIGIN, type Env } from "./env.js";
 
 const API = "https://en.wikipedia.org/w/api.php";
 const UA = "wikinews-worker/2.0 (https://github.com/fordred/wikinews; ford.red@gmail.com)";
-const SITE_ORIGIN = "https://wikinews.ford-red.workers.dev";
 
 /** Bound every upstream/self fetch: a hung Wikipedia must surface as an
  * error (triggering stale-if-error / retry next poll), not hang the
@@ -22,6 +21,10 @@ const FETCH_TIMEOUT_MS = 5_000;
  * /__admin/status can distinguish a dead cron from no edits without
  * burning the 1k/day KV write quota (≤48 writes/day). */
 const LASTPOLL_HEARTBEAT_MS = 30 * 60_000;
+/** Changed polls also refresh meta:lastpoll, but at most this often: a
+ * page edited every minute would otherwise write lastpoll+registry
+ * every minute (~2,880 KV writes/day, over the 1k/day free quota). */
+const LASTPOLL_CHANGE_THROTTLE_MS = 5 * 60_000;
 /** Brief pause between the two apiJson attempts (rate-limit backoff). */
 function retryPause(): Promise<void> {
   // Executor form: Promise.withResolvers is absent from the ES2022 lib
@@ -204,7 +207,9 @@ interface PollUpstream {
  * (list=recentchanges): 1 call/min base instead of 2, i.e. 1,440/day.
  * RC paginates with rccontinue (newer-first, oldest in window first) up
  * to 5 pages total; a page-2+ failure keeps page-1 data and is reported
- * via `error` rather than discarding the whole poll. */
+ * via `error` rather than discarding the whole poll. Likewise, hitting
+ * the 5-page cap with rccontinue still pending is reported via `error`
+ * (degraded) instead of silently masquerading as a fully scanned window. */
 async function pollUpstream(now: Date): Promise<PollUpstream> {
   const latest = new Map<string, number | null>();
   const events: RcEvent[] = [];
@@ -215,6 +220,7 @@ async function pollUpstream(now: Date): Promise<PollUpstream> {
     `&rcdir=newer&rclimit=500&rcprop=title%7Ctimestamp%7Cids%7Cloginfo`;
   let firstPageOk = false;
   let error: string | null = null;
+  let truncated = false;
   try {
     const first = await apiJson(
       `action=query&prop=revisions&rvslots=main&rvprop=ids&titles=${encodeURIComponent(forceTitles.join("|"))}&${rcParams}`,
@@ -230,10 +236,15 @@ async function pollUpstream(now: Date): Promise<PollUpstream> {
       const batch = rc.query?.recentchanges ?? [];
       events.push(...batch);
       rccontinue = rc.continue?.rccontinue;
+      if (page === 4 && rccontinue) truncated = true;
       if (batch.length === 0) break;
     }
   } catch (e) {
     error = String(e).slice(0, 200);
+    console.error("poll: upstream failed", error);
+  }
+  if (truncated && error === null) {
+    error = "recentchanges truncated after 5 pages (10-min window not fully scanned)";
     console.error("poll: upstream failed", error);
   }
   return { latest, events, firstPageOk, error };
@@ -282,13 +293,12 @@ function selfFetch(env: Env, url: string, init?: RequestInit): Promise<Response>
   return env.SELF ? env.SELF.fetch(url, withTimeout) : fetch(url, withTimeout);
 }
 
+/** Registry revid for one day. Throws on KV failure: the caller records
+ * it as degradation instead of mistaking an unreadable registry for
+ * "no entry" (which would look like a fresh change every poll). */
 async function getRegistryRev(env: Env, iso: string): Promise<number | null> {
-  try {
-    const v = await env.KV.get(`rev:${iso}`);
-    return v ? Number(v) : null;
-  } catch {
-    return null;
-  }
+  const v = await env.KV.get(`rev:${iso}`);
+  return v ? Number(v) : null;
 }
 
 export interface PollResult {
@@ -297,6 +307,8 @@ export interface PollResult {
   checked: number;
   changed: number;
   purgedTags: number;
+  /** Warm fetches issued. The cron runs in one PoP, so this warms only
+   * that PoP's cache; other PoPs fill on first visitor after the purge. */
   warmed: number;
   /** Merged first page (forced revids + RC page 1) succeeded. */
   forcedOk: boolean;
@@ -330,13 +342,17 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   // behaviour evicted all archive/sitemap entries per edit).
   let heartbeatDue = true;
   let rollover = true;
+  let lastPollAtMs = Number.NaN;
+  let lastPollReadFailed = false;
   try {
     const raw = await env.KV.get("meta:lastpoll");
     const parsed = raw ? (JSON.parse(raw) as { at?: unknown; day?: unknown }) : null;
     const atMs = typeof parsed?.at === "string" ? Date.parse(parsed.at) : Number.NaN;
+    lastPollAtMs = atMs;
     heartbeatDue = !Number.isFinite(atMs) || Date.now() - atMs >= LASTPOLL_HEARTBEAT_MS;
     rollover = parsed?.day !== todayIso;
   } catch (e) {
+    lastPollReadFailed = true;
     console.error("lastpoll read failed", String(e).slice(0, 200));
   }
 
@@ -350,9 +366,18 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   const pending: { iso: string; revid: number | null }[] = [];
   // Prefetch registry revids concurrently (one KV read per distinct day).
   const regs = new Map<string, number | null>();
+  let registryReadFailed = false;
   await Promise.all(
     [...new Set([...latest.keys()].map((t) => isoFromTitle(t)).filter((v): v is string => v !== null))].map(
-      async (iso) => { regs.set(iso, await getRegistryRev(env, iso)); },
+      async (iso) => {
+        try {
+          regs.set(iso, await getRegistryRev(env, iso));
+        } catch (e) {
+          registryReadFailed = true;
+          console.error("registry read failed", iso, String(e).slice(0, 200));
+          regs.set(iso, null);
+        }
+      },
     ),
   );
   for (const [title, revid] of latest) {
@@ -447,12 +472,16 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       }
     }
   }
-  const degraded = upstreamError !== null || !firstPageOk || kvError !== null || (!purgedOk && changed > 0);
-  // meta:lastpoll: record applied changes; on quiet polls refresh it at
-  // most every LASTPOLL_HEARTBEAT_MS so status shows cron liveness.
+  // meta:lastpoll: record applied changes (throttled to
+  // LASTPOLL_CHANGE_THROTTLE_MS so an edit storm cannot burn the KV
+  // write quota); on quiet polls refresh it at most every
+  // LASTPOLL_HEARTBEAT_MS so status shows cron liveness.
   // Carries `day` (rollover detection), rcOk/rcError/forcedOk and kvError
   // so degraded polls are visible instead of masquerading as healthy.
-  if ((purgedOk && changed > 0) || heartbeatDue || rollover) {
+  let lastPollWriteFailed = false;
+  const changeWriteDue = purgedOk && changed > 0 &&
+    (!Number.isFinite(lastPollAtMs) || Date.now() - lastPollAtMs >= LASTPOLL_CHANGE_THROTTLE_MS);
+  if (changeWriteDue || heartbeatDue || rollover) {
     try {
       await env.KV.put(
         "meta:lastpoll",
@@ -472,13 +501,24 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         }),
       );
     } catch (e) {
+      lastPollWriteFailed = true;
       console.error("lastpoll store failed", String(e).slice(0, 200));
     }
   }
+  // Degraded covers every failure that must not masquerade as healthy:
+  // upstream/RC errors, forced-check failure, registry/lastpoll KV
+  // failures (read or write, above), and any failed purge of a non-empty
+  // tag set (including a rollover-only archive/sitemap purge with no
+  // day changes). Computed after the lastpoll write so write failures
+  // are included.
+  const degraded = upstreamError !== null || !firstPageOk || kvError !== null || registryReadFailed ||
+    lastPollReadFailed || lastPollWriteFailed || (!purgedOk && uniqueTags.length > 0);
   // Warm the purged hot pages so the first visitor after an edit hits cache
   // instead of paying the upstream pull. Self-fetch invokes our own fetch
   // handler, whose response the platform stores. The body is streamed to
-  // discard (no full HTML decode in the cron).
+  // discard (no full HTML decode in the cron). Note the cron executes in
+  // a single PoP, so this warms only that PoP; the tag purge is global,
+  // other PoPs re-fill on their first post-edit visitor.
   for (const iso of purgedOk ? warmIsos.slice(0, 2) : []) {
     try {
       const r = await selfFetch(env, `${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });

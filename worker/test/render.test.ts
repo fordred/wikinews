@@ -68,6 +68,25 @@ test("filterDayChanges: real log delete beats earlier edit; log move accepted", 
   assert.equal(map.get("Portal:Current events/2026 December 25")?.logtype, "move");
 });
 
+test("filterDayChanges: recreate after delete wins over the delete (both orders)", () => {
+  const title = "Portal:Current events/2026 December 24";
+  const del = { title, type: "log", logtype: "delete", logaction: "delete", revid: 0, timestamp: "2026-12-26T00:05:00Z" };
+  const recreate = { title, type: "new", revid: 60, timestamp: "2026-12-26T00:06:00Z" };
+  for (const events of [[del, recreate], [recreate, del]]) {
+    const map = filterDayChanges(events);
+    assert.equal(map.get(title)?.type, "new");
+    assert.equal(map.get(title)?.revid, 60);
+  }
+  // rcid breaks same-second ties chronologically.
+  const sameSec = (rcid: number, extra: { type: string; revid: number; logtype?: string; logaction?: string }) =>
+    ({ title, timestamp: "2026-12-26T00:05:00Z", rcid, ...extra });
+  const map2 = filterDayChanges([
+    sameSec(200, { type: "new", revid: 60 }),
+    sameSec(100, { type: "log", logtype: "delete", logaction: "delete", revid: 0 }),
+  ]);
+  assert.equal(map2.get(title)?.type, "new");
+});
+
 test("legacy |content= wrapper (Jan 2025) renders non-empty", () => {
   const html = renderWikitext(contentOf("2025 January 15"));
   assert.match(html, /<h2>Armed conflicts and attacks<\/h2>/);

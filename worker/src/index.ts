@@ -17,7 +17,7 @@ import {
 import {
   MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, slugForIso, titleForDate, titleForIso,
 } from "./dates.js";
-import type { Env } from "./env.js";
+import { SITE_ORIGIN, type Env } from "./env.js";
 
 const SECURITY_HEADERS: Record<string, string> = {
   // script-src hash = sha256 of the SW_REGISTER inline script body below;
@@ -27,6 +27,7 @@ const SECURITY_HEADERS: Record<string, string> = {
     "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
   // preload is inert until ford-red.workers.dev is submitted to the browser
   // preload lists (hstspreload.org); token present declares intent.
   "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
@@ -239,7 +240,7 @@ function handleArchive(request: Request, route: ArchiveRoute, todayIso: string):
     tags.push(`archive-${route.year}-${String(route.month).padStart(2, "0")}`);
   }
   const reqUrl = new URL(request.url);
-  const full = wrapArchivePage(title, bodyHtml, leftHtml, reqUrl.origin, reqUrl.pathname);
+  const full = wrapArchivePage(title, bodyHtml, leftHtml, SITE_ORIGIN, reqUrl.pathname);
   const etag = `"a${fnv1a(full)}"`;
   const headers = sec({
     "content-type": "text/html; charset=utf-8",
@@ -267,6 +268,47 @@ function isValidIsoDay(s: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(s) && isoForDate(dateFromIso(s)) === s;
 }
 
+/** Cap on purge request bodies, enforced while streaming (mirrors the
+ * upstream JSON cap in ingest.ts). Legit requests are a few KB; the cap
+ * is sized for 100 max-length urls (~210 KB) with headroom. */
+const MAX_ADMIN_BODY_BYTES = 512 * 1024;
+
+class AdminBodyTooLargeError extends Error {
+  constructor(bytes: number) {
+    super(`admin request body exceeded ${MAX_ADMIN_BODY_BYTES} byte cap (>${bytes})`);
+    this.name = "AdminBodyTooLargeError";
+  }
+}
+
+/** Read a request body under a byte cap, then JSON-parse it. */
+async function readAdminJsonCapped(request: Request): Promise<unknown> {
+  const declared = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_ADMIN_BODY_BYTES) {
+    throw new AdminBodyTooLargeError(declared);
+  }
+  if (!request.body) return await request.json();
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > MAX_ADMIN_BODY_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new AdminBodyTooLargeError(total);
+    }
+    chunks.push(value);
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    buf.set(c, off);
+    off += c.length;
+  }
+  return JSON.parse(new TextDecoder().decode(buf)) as unknown;
+}
+
 async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") {
     return adminJson(request, { error: "method not allowed" }, 405);
@@ -279,12 +321,15 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   const urls: string[] = [];
   let body: { tags?: unknown; days?: unknown; urls?: unknown };
   try {
-    const parsed: unknown = await request.json();
+    const parsed: unknown = await readAdminJsonCapped(request);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       return adminJson(request, { error: "request body must be a JSON object" }, 400);
     }
     body = parsed as { tags?: unknown; days?: unknown; urls?: unknown };
   } catch (e) {
+    if (e instanceof AdminBodyTooLargeError) {
+      return adminJson(request, { error: `request body too large: chunk purge requests (max ${MAX_ADMIN_BODY_BYTES} bytes)` }, 413);
+    }
     console.error("admin purge: invalid JSON body", String(e).slice(0, 200));
     return adminJson(request, { error: "invalid JSON body" }, 400);
   }
@@ -387,33 +432,38 @@ async function handleAdminStatus(request: Request, env: Env): Promise<Response> 
   if (!auth.ok) {
     return adminJson(request, { error: auth.status === 404 ? "not found" : "forbidden" }, auth.status);
   }
-  // Registry via KV list metadata (poller stores revid in metadata), so
-  // this is ceil(N/1000) list calls and zero per-key reads in the common
-  // case. Values written before metadata existed fall back to a read.
-  // Paginates on cursor; a KV failure is a 503, never a healthy-looking
-  // empty registry.
+  // Summary (default) skips the registry listing entirely: the watchdog
+  // only needs lastPoll liveness, and the registry grows ~1 key/day
+  // forever. ?full=1 returns it via KV list metadata (poller stores
+  // revid in metadata), so ceil(N/1000) list calls and zero per-key
+  // reads in the common case. Values written before metadata existed
+  // fall back to a read. Paginates on cursor; a KV failure in full
+  // mode is a 503, never a healthy-looking empty registry.
+  const full = new URL(request.url).searchParams.get("full") === "1";
   const registry: Record<string, number> = {};
   let degraded = false;
-  try {
-    let cursor: string | undefined;
-    do {
-      const listed = await env.KV.list({ prefix: "rev:", cursor });
-      for (const k of listed.keys) {
-        const meta = k.metadata;
-        const metaRevid =
-          meta && typeof meta === "object" && "revid" in meta ? meta.revid : undefined;
-        if (typeof metaRevid === "number") {
-          registry[k.name.slice(4)] = metaRevid;
-        } else {
-          const v = await env.KV.get(k.name);
-          if (v !== null) registry[k.name.slice(4)] = Number(v);
+  if (full) {
+    try {
+      let cursor: string | undefined;
+      do {
+        const listed = await env.KV.list({ prefix: "rev:", cursor });
+        for (const k of listed.keys) {
+          const meta = k.metadata;
+          const metaRevid =
+            meta && typeof meta === "object" && "revid" in meta ? meta.revid : undefined;
+          if (typeof metaRevid === "number") {
+            registry[k.name.slice(4)] = metaRevid;
+          } else {
+            const v = await env.KV.get(k.name);
+            if (v !== null) registry[k.name.slice(4)] = Number(v);
+          }
         }
-      }
-      cursor = listed.list_complete === false ? listed.cursor : undefined;
-    } while (cursor);
-  } catch (e) {
-    console.error("status: KV list failed", String(e).slice(0, 200));
-    return adminJson(request, { error: "registry unavailable" }, 503);
+        cursor = listed.list_complete === false ? listed.cursor : undefined;
+      } while (cursor);
+    } catch (e) {
+      console.error("status: KV list failed", String(e).slice(0, 200));
+      return adminJson(request, { error: "registry unavailable" }, 503);
+    }
   }
   let lastPoll: unknown = null;
   try {
@@ -423,7 +473,7 @@ async function handleAdminStatus(request: Request, env: Env): Promise<Response> 
     degraded = true;
     console.error("status: lastpoll read failed", String(e).slice(0, 200));
   }
-  return adminJson(request, { today: isoForDate(new Date()), registry, lastPoll, ...(degraded ? { degraded: true } : {}) });
+  return adminJson(request, { today: isoForDate(new Date()), ...(full ? { registry } : {}), lastPoll, ...(degraded ? { degraded: true } : {}) });
 }
 
 function handleRobots(request: Request, origin: string): Response {
@@ -479,7 +529,9 @@ function noNewsResponse(iso: string, todayIso: string, origin: string, method: s
     "cache-control": "public, max-age=60, s-maxage=60",
     "cache-tag": `wikinews,day-${iso}`,
   });
-  if (ifNoneMatchMatches(ifNoneMatch ?? null, etag)) {
+  // "*" matches only existing representations; this 404 must not 304 on
+  // it (a specific matching etag of the 404 shell still may).
+  if ((ifNoneMatch ?? "").trim() !== "*" && ifNoneMatchMatches(ifNoneMatch ?? null, etag)) {
     return new Response(null, { status: 304, headers });
   }
   return new Response(method === "HEAD" ? null : placeholder, { status: 404, headers });
@@ -528,10 +580,10 @@ export default {
       return handleAdminStatus(request, env);
     }
     if (url.pathname === "/robots.txt") {
-      return handleRobots(request, url.origin);
+      return handleRobots(request, SITE_ORIGIN);
     }
     if (url.pathname === "/sitemap.xml") {
-      return handleSitemap(request, url.origin);
+      return handleSitemap(request, SITE_ORIGIN);
     }
 
     const todayIso = isoForDate(new Date());
@@ -569,7 +621,7 @@ export default {
     // Beyond tomorrow no day page can exist yet (every timezone is at most
     // tomorrow): render the no-news shell directly, skipping upstream.
     if ("iso" in route && route.iso > tomorrowIso) {
-      return noNewsResponse(route.iso, todayIso, url.origin, request.method, request.headers.get("if-none-match"));
+      return noNewsResponse(route.iso, todayIso, SITE_ORIGIN, request.method, request.headers.get("if-none-match"));
     }
 
     const candidates: string[] = "iso" in route ? [route.iso] : [todayIso, yesterdayIso];
@@ -657,7 +709,7 @@ export default {
           return new Response(null, { status: 304, headers });
         }
         const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
-        const full = wrapPage(iso, content.revid, bodyHtml, currentForNav, content.timestamp, url.origin);
+        const full = wrapPage(iso, content.revid, bodyHtml, currentForNav, content.timestamp, SITE_ORIGIN);
         return new Response(request.method === "HEAD" ? null : full, { headers });
       } catch (e) {
         upstreamFailed = true;
@@ -687,7 +739,7 @@ export default {
     // the short negative cache, so the day appears as soon as Wikipedia
     // publishes it and crawlers/SW keep treating it as missing.
     const missIso = "iso" in route ? route.iso : todayIso;
-    return noNewsResponse(missIso, todayIso, url.origin, request.method, request.headers.get("if-none-match"));
+    return noNewsResponse(missIso, todayIso, SITE_ORIGIN, request.method, request.headers.get("if-none-match"));
   },
 
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {

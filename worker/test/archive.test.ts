@@ -2,8 +2,18 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  archiveIndexBody, archiveMonthBody, archiveYearBody, buildSitemap, parseArchiveRoute, sitemapStream,
+  archiveIndexBody, archiveMonthBody, archiveYearBody, parseArchiveRoute, sitemapStream,
 } from "../src/archive.js";
+import { allDayIsos, slugForIso } from "../src/dates.js";
+
+/** Unstreamed oracle: the streamed sitemap must stay byte-identical. */
+function buildSitemap(origin: string, todayIso: string): string {
+  const urls: string[] = [];
+  for (const iso of allDayIsos(new Date(`${todayIso}T00:00:00Z`))) {
+    urls.push(`<url><loc>${origin}/${slugForIso(iso)}</loc></url>`);
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`;
+}
 
 const TODAY = "2026-12-25";
 

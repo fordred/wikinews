@@ -7,7 +7,7 @@
     "test": "node --import tsx --test \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "lint": "eslint .",
-    "deploy": "wrangler deploy"
+    "deploy": "node ../scripts/deploy.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261223.1",

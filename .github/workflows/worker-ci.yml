@@ -52,7 +52,27 @@ jobs:
         run: |
           node --check scripts/deploy.mjs
           node --check scripts/check-sw.mjs
-          node scripts/deploy.mjs --dry-run --allow-dirty
+          node scripts/deploy.mjs --dry-run --allow-dirty > /tmp/deploy-dry-run.json
+          # Parity: upload metadata must be derived from wrangler.jsonc,
+          # never hand-mirrored in deploy.mjs (a drifted binding/cache/
+          # cron value would silently ship a different Worker config).
+          python3 - <<'PY'
+          import json
+          dry = json.load(open("/tmp/deploy-dry-run.json"))
+          config = json.load(open("worker/wrangler.jsonc"))
+          meta = dry["metadata"]
+          bindings = {b["name"]: b for b in meta["bindings"]}
+          kv_cfg = next(n for n in config["kv_namespaces"] if n["binding"] == "KV")
+          assert bindings["KV"] == {"type": "kv_namespace", "name": "KV", "namespace_id": kv_cfg["id"]}, bindings.get("KV")
+          assert bindings["SELF"] == {"type": "service", "name": "SELF", "service": "wikinews"}, bindings.get("SELF")
+          assert bindings["ADMIN_TOKEN"]["type"] == "secret_text", bindings.get("ADMIN_TOKEN")
+          assert meta["cache_options"] == {"enabled": config["cache"]["enabled"], "cross_version_cache": config["cache"]["cross_version_cache"]}, meta["cache_options"]
+          assert meta["placement"] == config["placement"], meta.get("placement")
+          assert meta["compatibility_date"] == config["compatibility_date"], meta.get("compatibility_date")
+          assert dry["crons"] == config["triggers"]["crons"], dry.get("crons")
+          assert dry["site"] == "https://wikinews.ford-red.workers.dev", dry.get("site")
+          print("deploy dry-run metadata parity OK")
+          PY
 
   python:
     runs-on: ubuntu-latest

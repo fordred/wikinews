@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 import worker, { cacheControlFor } from "../src/index.js";
 import { pollInvalidator, revidOnly, textLength } from "../src/ingest.js";
@@ -63,6 +64,7 @@ const yesterdayTitle = titleForIso(yesterdayIso);
 let pages: Record<string, PageSpec> = {};
 let rcEvents: unknown[] = [];
 let rcPage2: unknown[] | null = null;
+let rcAlwaysContinue = false;
 let fetchUrls: string[] = [];
 const realFetch = globalThis.fetch;
 
@@ -93,7 +95,7 @@ function installFetchStub() {
       };
       if (titles.length) query.pages = pageObjs;
       const body: Record<string, unknown> = { query };
-      if (rcPage2 && !p.has("rccontinue")) body.continue = { rccontinue: "TOKEN2" };
+      if ((rcPage2 && !p.has("rccontinue")) || rcAlwaysContinue) body.continue = { rccontinue: "TOKEN" };
       return Response.json(body);
     }
     return Response.json({ query: { pages: pageObjs } });
@@ -104,6 +106,7 @@ function resetStub() {
   pages = {};
   rcEvents = [];
   rcPage2 = null;
+  rcAlwaysContinue = false;
   fetchUrls = [];
 }
 
@@ -142,6 +145,12 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(csp, /worker-src 'self'/);
       assert.match(csp, /script-src 'sha256-/);
       assert.doesNotMatch(csp, /script-src 'unsafe-inline'/);
+      // The hash must be exactly sha256 of the inline registration body:
+      // a stale hash silently blocks SW registration in real browsers.
+      const scriptBody = body.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+      const scriptHash = createHash("sha256").update(scriptBody).digest("base64");
+      assert.ok(csp.includes(`script-src 'sha256-${scriptHash}'`), "CSP script hash must equal sha256 of the inline SW registration body");
+      assert.match(res.headers.get("permissions-policy") ?? "", /camera=\(\)/);
       assert.match(csp, /require-trusted-types-for 'script'/);
       assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=31536000/);
       assert.equal(res.headers.get("cross-origin-opener-policy"), "same-origin");
@@ -174,6 +183,19 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(evil.status, 302);
       assert.equal(evil.headers.get("location"), "/evil.example/");
+    });
+
+    await t.test("canonical origin is pinned regardless of request host", async () => {
+      resetStub();
+      pages = { [yesterdayTitle]: { revid: 200, content: wt("alpha") } };
+      const { ctx } = fakeCtx();
+      const res = await worker.fetch(
+        new Request(`http://127.0.0.1:8787/${slugForIso(yesterdayIso)}`), env(), ctx,
+      );
+      assert.equal(res.status, 200);
+      const body = await res.text();
+      assert.match(body, /<link rel="canonical" href="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
+      assert.doesNotMatch(body, /127\.0\.0\.1/);
     });
 
     await t.test("conditional request uses revid-only check and returns 304", async () => {
@@ -297,6 +319,26 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(head.status, 404);
       assert.equal(await head.text(), "");
       assert.equal(fetchUrls.length, 0);
+    });
+
+    await t.test("If-None-Match * does not 304 a missing day; its exact etag does", async () => {
+      resetStub();
+      pages = {};
+      const { ctx } = fakeCtx();
+      const dayUrl = `https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`;
+      const star = await worker.fetch(
+        new Request(dayUrl, { headers: { "if-none-match": "*" } }), env(), ctx,
+      );
+      assert.equal(star.status, 404);
+      assert.match(await star.text(), /No news for this date/);
+      const first = await worker.fetch(new Request(dayUrl), env(), ctx);
+      assert.equal(first.status, 404);
+      const etag = first.headers.get("etag") ?? "";
+      assert.ok(etag);
+      const cond = await worker.fetch(
+        new Request(dayUrl, { headers: { "if-none-match": etag } }), env(), ctx,
+      );
+      assert.equal(cond.status, 304);
     });
 
     await t.test("homepage falls back to yesterday when today is missing", async () => {
@@ -495,7 +537,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(warmCalls.length, 2);
 
       const status = await worker.fetch(
-        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status?full=1", {
           headers: { authorization: "Bearer test-token" },
         }),
         { KV: kv, ADMIN_TOKEN: "test-token" } as never, ctx,
@@ -567,7 +609,9 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(!fetchUrls.some((u) => u.includes("__admin/purge")));
 
       // A today-only change must not purge archive/sitemap (rollover only)
-      // and must not write any sitemap KV copy (KV puts = rev + lastpoll).
+      // and must not write any sitemap KV copy. KV puts = rev only:
+      // the lastpoll change-write is throttled to 5 min and the previous
+      // poll in this test just wrote it.
       pages[todayTitle] = { revid: 1000, content: wt("t3") };
       rcEvents = [{ title: todayTitle, type: "edit", revid: 1000, timestamp: "2026-01-01T00:00:00Z" }];
       const putsBefore = kv.puts;
@@ -577,7 +621,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(!purges.flat().includes("sitemap"));
       assert.ok(!purges.flat().includes("archive"));
       assert.equal(kv.map.has("meta:sitemap"), false);
-      assert.equal(kv.puts - putsBefore, 2);
+      assert.equal(kv.puts - putsBefore, 1);
 
       // Sitemap is generated lazily (streamed) by its route, not the poller.
       const smRes = await worker.fetch(
@@ -689,6 +733,108 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(r2.changed, 0);
       assert.equal(kv.puts, putsBefore + 1);
       assert.equal(purges.length, 0);
+    });
+
+    await t.test("recentchanges pagination cap is reported as degraded truncation", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 100, content: wt("t") },
+        [yesterdayTitle]: { revid: 200, content: wt("y") },
+      };
+      rcEvents = [{ title: yesterdayTitle, type: "edit", revid: 201, timestamp: "2026-01-01T00:00:00Z" }];
+      rcAlwaysContinue = true;
+      const kv = new FakeKV();
+      const { ctx } = fakeCtx();
+      const r = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r.rcEvents, 5);
+      assert.equal(r.rcOk, false);
+      assert.match(r.rcError ?? "", /truncated/);
+      assert.equal(r.degraded, true);
+      // Page-1/forced data still applies despite the truncated window.
+      assert.equal(r.changed, 2);
+      assert.equal(kv.map.get(`rev:${yesterdayIso}`), "201");
+    });
+
+    await t.test("poll degraded flags rollover-only purge failure and lastpoll KV failures", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 100, content: wt("t") },
+        [yesterdayTitle]: { revid: 200, content: wt("y") },
+      };
+      const seedRevs = (kv: FakeKV) => {
+        kv.map.set(`rev:${todayIso}`, "100");
+        kv.map.set(`rev:${yesterdayIso}`, "200");
+      };
+      // Rollover-only purge failure: no day changes, archive/sitemap tags fail.
+      const kv1 = new FakeKV();
+      seedRevs(kv1);
+      await kv1.put("meta:lastpoll", JSON.stringify({ at: new Date().toISOString(), day: yesterdayIso }));
+      const failCtx = {
+        waitUntil() {},
+        cache: { purge: async () => { throw new Error("purge boom"); } },
+      } as never;
+      const r1 = await pollInvalidator({ KV: kv1 } as never, failCtx);
+      assert.equal(r1.rollover, true);
+      assert.equal(r1.changed, 0);
+      assert.equal(r1.degraded, true);
+
+      // lastpoll read failure.
+      const kv2 = new FakeKV();
+      seedRevs(kv2);
+      const origGet = kv2.get.bind(kv2);
+      kv2.get = async (k: string) => {
+        if (k === "meta:lastpoll") throw new Error("kv down");
+        return origGet(k);
+      };
+      const { ctx: ctx2 } = fakeCtx();
+      const r2 = await pollInvalidator({ KV: kv2 } as never, ctx2);
+      assert.equal(r2.degraded, true);
+
+      // lastpoll write failure (heartbeat due on a fresh registry).
+      const kv3 = new FakeKV();
+      seedRevs(kv3);
+      const origPut = kv3.put.bind(kv3);
+      kv3.put = async (k: string, v: string, opts?: { metadata?: unknown }) => {
+        if (k === "meta:lastpoll") throw new Error("kv down");
+        return origPut(k, v, opts);
+      };
+      const { ctx: ctx3 } = fakeCtx();
+      const r3 = await pollInvalidator({ KV: kv3 } as never, ctx3);
+      assert.equal(r3.degraded, true);
+    });
+
+    await t.test("changed-poll lastpoll writes are throttled to 5 minutes", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 100, content: wt("t") },
+        [yesterdayTitle]: { revid: 200, content: wt("y") },
+      };
+      const kv = new FakeKV();
+      kv.map.set(`rev:${todayIso}`, "100");
+      kv.map.set(`rev:${yesterdayIso}`, "200");
+      const seededAt = new Date(Date.now() - 60_000).toISOString();
+      await kv.put("meta:lastpoll", JSON.stringify({ at: seededAt, day: todayIso }));
+      const { ctx } = fakeCtx();
+
+      // Change 1 min after the last write: registry updates, lastpoll does not.
+      pages[todayTitle] = { revid: 101, content: wt("t2") };
+      let putsBefore = kv.puts;
+      const r1 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r1.changed, 1);
+      assert.equal(kv.map.get(`rev:${todayIso}`), "101");
+      assert.equal(kv.puts - putsBefore, 1);
+      const lp1: { at: string } = JSON.parse(kv.map.get("meta:lastpoll") ?? "{}");
+      assert.equal(lp1.at, seededAt);
+
+      // Change 6 min after the last write: lastpoll refreshes too.
+      await kv.put("meta:lastpoll", JSON.stringify({ at: new Date(Date.now() - 6 * 60_000).toISOString(), day: todayIso }));
+      pages[todayTitle] = { revid: 102, content: wt("t3") };
+      putsBefore = kv.puts;
+      const r2 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r2.changed, 1);
+      assert.equal(kv.puts - putsBefore, 2);
+      const lp2: { at: string } = JSON.parse(kv.map.get("meta:lastpoll") ?? "{}");
+      assert.ok(Date.now() - Date.parse(lp2.at) < 60_000);
     });
 
     await t.test("apiJson retries once after 503 and sends an abort signal", async () => {
@@ -824,7 +970,19 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       }
       assert.equal(purges.length, purgesBefore);
 
-      // Status: KV list failure is 503, not healthy empty registry.
+      // Oversized purge bodies are capped while streaming (413, nothing purged).
+      const bigRes = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
+          method: "POST",
+          headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+          body: JSON.stringify({ tags: ["current"], pad: "x".repeat(600 * 1024) }),
+        }),
+        authedEnv, ctx,
+      );
+      assert.equal(bigRes.status, 413);
+      assert.equal(purges.length, purgesBefore);
+
+      // Status full mode: KV list failure is 503, not healthy empty registry.
       const badKv = {
         list: async () => { throw new Error("kv down"); },
         get: async () => null,
@@ -832,7 +990,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         delete: async () => {},
       };
       const st = await worker.fetch(
-        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status?full=1", {
           headers: { authorization: "Bearer test-token" },
         }),
         { KV: badKv, ADMIN_TOKEN: "test-token" } as never, ctx,
@@ -848,6 +1006,41 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       );
       assert.equal(stHead.status, 200);
       assert.equal(await stHead.text(), "");
+
+      // Summary (default) skips the registry listing entirely: even with
+      // KV list down it answers liveness (today + lastPoll) alone, and
+      // carries no registry key.
+      const summaryBad = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+          headers: { authorization: "Bearer test-token" },
+        }),
+        { KV: badKv, ADMIN_TOKEN: "test-token" } as never, ctx,
+      );
+      assert.equal(summaryBad.status, 200);
+      const summaryBadBody: { today: string; registry?: unknown; lastPoll: unknown } = await summaryBad.json();
+      assert.equal(summaryBadBody.registry, undefined);
+      assert.equal(summaryBadBody.lastPoll, null);
+
+      const kvOk = new FakeKV();
+      await kvOk.put(`rev:${yesterdayIso}`, "200");
+      await kvOk.put("meta:lastpoll", JSON.stringify({ at: new Date().toISOString(), day: todayIso, changed: 1 }));
+      const summaryOk = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status", {
+          headers: { authorization: "Bearer test-token" },
+        }),
+        { KV: kvOk, ADMIN_TOKEN: "test-token" } as never, ctx,
+      );
+      const summaryOkBody: { registry?: unknown; lastPoll: { changed: number } } = await summaryOk.json();
+      assert.equal(summaryOkBody.registry, undefined);
+      assert.equal(summaryOkBody.lastPoll.changed, 1);
+      const fullOk = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/status?full=1", {
+          headers: { authorization: "Bearer test-token" },
+        }),
+        { KV: kvOk, ADMIN_TOKEN: "test-token" } as never, ctx,
+      );
+      const fullOkBody: { registry: Record<string, number> } = await fullOk.json();
+      assert.equal(fullOkBody.registry[yesterdayIso], 200);
     });
 
     await t.test("unknown paths 404 bare without upstream calls", async () => {

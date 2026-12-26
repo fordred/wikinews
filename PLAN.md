@@ -70,13 +70,16 @@ flowchart LR
   The sitemap is **streamed** (~500 URLs per chunk) on a cache miss —
   no 611 KB string build, no KV copy.
 - `GET /__admin/status` (same token, `Cache-Control: no-store`, empty
-  body for HEAD) returns the revid registry (KV list metadata +
+  body for HEAD) returns summary liveness by default (`today`,
+  `meta:lastpoll` — poll day, `forcedOk`, `rcOk`/`rcError`, `kvError`;
+  the watchdog's only need, no growing registry listing); `?full=1`
+  additionally returns the revid registry (KV list metadata +
   pagination; `503` if KV list fails — never a fake-healthy empty
-  registry) and `meta:lastpoll` (poll day, `forcedOk`, `rcOk`/`rcError`,
-  `kvError`). `POST /__admin/purge` validates strictly: tags match
+  registry). `POST /__admin/purge` validates strictly: tags match
   `^[a-z0-9][a-z0-9-]{0,63}$`, days are real ISO dates, urls are
   same-origin relative paths; `tags`+`days` union; ≤100 tags/urls per
-  call (400 beyond — callers chunk). Body `{tags:[…]}`, `{days:[…]}`,
+  call (400 beyond — callers chunk); request body streaming-capped at
+  512 KB (413 beyond). Body `{tags:[…]}`, `{days:[…]}`,
   `{urls:[…]}`, or `{}` (= all `wikinews`-tagged entries). Token-gated
   by Worker secret `ADMIN_TOKEN` (`secret_text`); disabled (404) when
   unset. Use after template/CSS deploys.
@@ -87,7 +90,9 @@ flowchart LR
   from every page via a Trusted Types policy + CSP SHA-256 hash.
 - Hardening on all responses: CSP `default-src 'none'` (+ hashed inline
   script, `worker-src 'self'`, `style-src 'unsafe-inline'`, Trusted
-  Types), `nosniff`, `Referrer-Policy: same-origin`, HSTS (with inert
+  Types), `nosniff`, `Referrer-Policy: same-origin`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`,
+  HSTS (with inert
   `preload` token), COOP `same-origin`; content in `<main>`, page date
   as `<h1>`.
 - Response: `Cache-Tag: wikinews,day-<iso>` (+ `current` on `/`),
@@ -109,9 +114,12 @@ Cron (`* * * * *`, the only schedule): one **merged** API request per
 minute carries the forced today/yesterday revid check
 (`prop=revisions&rvprop=ids`) and RecentChanges page 1
 (`list=recentchanges`, namespace 100, 10-min overlap window,
-`rcprop=…|loginfo`), paginating RC-only up to 5 pages total. Real
+`rcprop=…|loginfo`), paginating RC-only up to 5 pages total (hitting
+the cap with `rccontinue` still pending is reported as a degraded
+truncation, never a healthy full scan). Real
 delete/move rows arrive as `type:"log"` + `logtype` — handled
-(incl. delete-beats-earlier-edit in the same window). MediaWiki
+chronologically (timestamp, then rcid: delete beats an earlier edit,
+but a recreate after a delete wins). MediaWiki
 HTTP-200 `error` payloads throw (retry only `maxlag`/`ratelimited`)
 instead of reading as "no data"; upstream JSON is byte-capped (1 MB)
 while streaming and parse errors are not retried.
@@ -126,9 +134,13 @@ global purge. At UTC-day rollover (detected via `day` in
 `meta:lastpoll`) the poller additionally purges `archive`+`sitemap`
 once — not on every today-page edit. Warm-fetch (via `SELF`, body
 streamed to discard) the purged hot day pages (today/yesterday) so
-first visitors hit cache. `meta:lastpoll` heartbeat ≤ every 30 min
-records `day`, `forcedOk`, `rcOk`/`rcError`, `kvError`, so degraded
-polls never masquerade as healthy; the scheduled handler logs when
+first visitors in the cron's PoP hit cache (other PoPs fill on their
+first post-purge visitor). `meta:lastpoll` heartbeat ≤ every 30 min
+on quiet polls and ≤ every 5 min on changed polls (edit-storm KV
+quota throttle) records `day`, `forcedOk`, `rcOk`/`rcError`,
+`kvError`, so degraded polls — including lastpoll/registry KV
+failures and any failed purge, rollover-only included — never
+masquerade as healthy; the scheduled handler logs when
 changed > 0 or degraded.
 
 Rendering (`worker/src/render.ts`): modern `top=no` and legacy
@@ -145,7 +157,7 @@ skip the packet cost. External links are constrained to http(s).
 |---|---|---|
 | Worker requests | cron 1,440/day + ≤3 SELF/change poll + visits | 100,000/day |
 | KV reads | poller registry+lastpoll, conditional fast path, sitemap none (streamed), admin status | 100k/day |
-| KV writes | ≈2× change polls + ≤48/day heartbeat + rollover | 1k/day |
+| KV writes | ≈1 registry write/change poll + `meta:lastpoll` ≤288/day (5-min throttle incl. 30-min heartbeat) + rollover | 1k/day |
 | CPU | ~0.2 ms/render full day (local measure); sitemap streamed | 10ms |
 | Subrequests | cron ≤8 (1 merged + ≤4 RC pages + purge + ≤2 warm); serving ≤2 | 50 |
 | Wikimedia API | 1,440/day merged base + RC pagination + warm/miss/conditional; UA + `maxlag=5` | — |
@@ -179,9 +191,21 @@ skip the packet cost. External links are constrained to http(s).
   gated on render-version change); CI/docs (runtime smoke job via
   wrangler dev, deploy dry-run in CI, tests typechecked, watchdog unit
   tests, this PLAN rewritten to match code).
+- Follow-up batch (2026-12-26): RC chronology (timestamp/rcid) +
+  truncation/degraded completeness (lastpoll/registry KV failures,
+  rollover-only purge failures), lastpoll 5-min change throttle, exact
+  CSP-hash unit test, deploy metadata derived from `wrangler.jsonc` +
+  post-upload verification (render version, `/`, status, cron
+  schedules) + CI dry-run parity assert, status summary mode
+  (`?full=1` for registry), purge body cap, `Permissions-Policy`,
+  `If-None-Match: *` no-304-on-missing fix, pinned canonical origin,
+  dead `buildSitemap` removed (oracle moved to tests), watchdog
+  rotating historical-day sample.
 - CI: `worker-ci` (unit tests, typecheck src+tests, lint/SARIF, deploy
-  dry-run, python watchdog tests + Bandit, wrangler-dev runtime smoke);
-  hourly `freshness-watchdog` (revid drift + lastPoll liveness, heals
+  dry-run + wrangler.jsonc parity, python watchdog tests + Bandit,
+  wrangler-dev runtime smoke);
+  hourly `freshness-watchdog` (revid drift today/yesterday + rotating
+  historical sample + lastPoll liveness, heals
   via admin purge; exit 1 when cron stale/degraded even after healing).
 
 ## Deploy notes
@@ -198,15 +222,23 @@ subject). It records the previous version id, re-applies observability
 script-settings (non-fatally), and purges the `wikinews` edge tag via
 `/__admin/purge` **unless** the live `/sw.js` render version already
 matches the new bundle (`--force-purge` overrides); purge failure retries
-once then exits nonzero (`--allow-stale` to accept). `--dry-run` prints
+once then exits nonzero (`--allow-stale` to accept). Upload metadata
+(bindings, cache options, placement, compatibility date) is derived
+from `wrangler.jsonc` at deploy time — unmapped binding keys fail the
+deploy loudly instead of being dropped. After purge it verifies the
+live deployment (polls `/sw.js` for the new render version, checks
+`/` + `/__admin/status`, asserts cron schedules intact) and exits
+nonzero on failure unless `--allow-stale`. `--dry-run` prints
 the exact metadata without uploading. Rollback:
 `node scripts/deploy.mjs --rollback <previousVersionId>` (printed at
 deploy time), which redeploys that version at 100% and purges.
 
-`cd worker && npx wrangler deploy` also works (config carries cache
+`cd worker && npm run deploy` delegates to `scripts/deploy.mjs`
+(same annotations/purge/verify). Invoking `npx wrangler deploy`
+directly also works (config carries cache
 block, cron, KV binding, `secrets.required`) but does **not** set
-commit annotations or the purge/previous-version handling — prefer
-`scripts/deploy.mjs` for production. Schedules and the workers.dev route are
+commit annotations or the purge/previous-version/verification
+handling — prefer `scripts/deploy.mjs` for production. Schedules and the workers.dev route are
 separate resources that persist across uploads; if creating them fresh:
 `PUT …/workers/scripts/wikinews/schedules` with a bare array body
 `[{cron: "* * * * *"}]`, and enable the route via

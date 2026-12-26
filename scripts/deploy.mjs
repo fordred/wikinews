@@ -7,7 +7,14 @@
 // the version ends up with only {workers/triggered_by: version_upload}.
 // This script sets annotations explicitly at upload time. Schedules and
 // the workers.dev subdomain route are separate resources and persist
-// across uploads (set them once via API/Wrangler; see PLAN.md).
+// across uploads (set them once via API/Wrangler; see PLAN.md); the
+// post-upload verification below asserts the cron schedule survived.
+//
+// Upload metadata (bindings, cache, placement, compatibility date) is
+// DERIVED from worker/wrangler.jsonc — never hand-mirror it here, or a
+// binding added in wrangler.jsonc silently vanishes from production
+// deploys. Binding types this generator does not map are rejected
+// loudly instead of being dropped (see UNSUPPORTED_BINDING_KEYS).
 //
 // Auth (first match):
 //   1. CLOUDFLARE_API_TOKEN env var
@@ -23,11 +30,14 @@
 // Usage: ADMIN_TOKEN=... CLOUDFLARE_API_TOKEN=... node scripts/deploy.mjs [--dry-run]
 // Flags: --allow-dirty (deploy uncommitted tree, annotated "-dirty"),
 // --force-purge (purge edge cache even if render version unchanged),
-// --allow-stale (exit 0 even if post-deploy purge fails; version is live),
+// --allow-stale (exit 0 even if post-deploy purge/verification fails; version is live),
 // --rollback <versionId> (redeploy a previous Worker version, then purge).
 // Post-upload edge purge runs unless the live /sw.js render version already
 // matches the new bundle (output unchanged); purge failure exits nonzero
 // unless --allow-stale. Previous version id is printed before upload.
+// After purge, the live deployment is verified (render version on
+// /sw.js, GET / and /__admin/status reachable, cron schedules intact);
+// verification failure also exits nonzero unless --allow-stale.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -37,6 +47,7 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const workerDir = join(root, "worker");
+const SITE = "https://wikinews.ford-red.workers.dev";
 const argv = process.argv.slice(2);
 const dryRun = argv.includes("--dry-run");
 const allowDirty = argv.includes("--allow-dirty");
@@ -57,6 +68,28 @@ if (dirty && !allowDirty && !dryRun) {
 const config = JSON.parse(readFileSync(join(workerDir, "wrangler.jsonc"), "utf8"));
 const kvId = config.kv_namespaces?.find((n) => n.binding === "KV")?.id;
 if (!kvId) throw new Error("KV binding not found in worker/wrangler.jsonc");
+const expectedCrons = config.triggers?.crons ?? [];
+// Binding-bearing wrangler.jsonc keys the generator below does not map
+// to upload metadata yet. Fail loudly rather than silently dropping
+// them from production deploys: extend the generator when adding one.
+const UNSUPPORTED_BINDING_KEYS = [
+  "d1_databases", "r2_buckets", "queues", "durable_objects", "workflows",
+  "vectorize", "hyperdrive", "ai", "browser", "images", "assets",
+  "analytics_engine_datasets", "mtls_certificates",
+];
+for (const key of UNSUPPORTED_BINDING_KEYS) {
+  if (config[key] !== undefined) {
+    throw new Error(`wrangler.jsonc sets unsupported-for-deploy.mjs binding key "${key}": extend the metadata generator in scripts/deploy.mjs instead of dropping it silently`);
+  }
+}
+const cacheOptions = config.cache
+  ? { enabled: config.cache.enabled ?? true, cross_version_cache: config.cache.cross_version_cache ?? false }
+  : { enabled: true, cross_version_cache: true };
+const observabilitySettings = config.observability ?? {
+  enabled: true,
+  issues: { enabled: true },
+  traces: { enabled: true, head_sampling_rate: 1 },
+};
 
 // Bundle with the locally pinned esbuild (worker/package.json devDep) —
 // never `npx -y` (fetches latest arbitrary code with deploy secrets in env).
@@ -119,14 +152,18 @@ if (!adminToken && !dryRun) {
 const metadata = {
   main_module: "worker.mjs",
   compatibility_date: config.compatibility_date ?? "2026-12-25",
-  cache_options: { enabled: true, cross_version_cache: true },
-  placement: { mode: "smart" },
+  cache_options: cacheOptions,
+  ...(config.placement ? { placement: config.placement } : {}),
+  // Derived from wrangler.jsonc (kv_namespaces/services/vars) plus the
+  // injected ADMIN_TOKEN secret, which has no wrangler.jsonc entry
+  // beyond `secrets.required`. Cron self-calls (purge + warm) must use
+  // the SELF service binding: same-zone global fetch() to our own
+  // workers.dev URL never invokes the handler.
   bindings: [
-    { type: "kv_namespace", name: "KV", namespace_id: kvId },
+    ...(config.kv_namespaces ?? []).map((ns) => ({ type: "kv_namespace", name: ns.binding, namespace_id: ns.id })),
+    ...Object.entries(config.vars ?? {}).map(([name, text]) => ({ type: "plain_text", name, text: String(text) })),
     { type: "secret_text", name: "ADMIN_TOKEN", text: adminToken },
-    // Cron self-calls (purge + warm) must use this binding: same-zone
-    // global fetch() to our own workers.dev URL never invokes the handler.
-    { type: "service", name: "SELF", service: "wikinews" },
+    ...(config.services ?? []).map((s) => ({ type: "service", name: s.binding, service: s.service })),
   ],
   annotations,
 };
@@ -139,6 +176,8 @@ if (dryRun) {
     gitSubject,
     dirty,
     renderVersion,
+    site: SITE,
+    crons: expectedCrons,
     ...(rollbackId ? { rollback: { strategy: "percentage", versions: [{ version_id: rollbackId, percentage: 100 }] } } : {}),
     metadata: { ...metadata, bindings: metadata.bindings.map((b) => ({ ...b, text: b.text ? "***" : undefined })) },
   }, null, 2));
@@ -169,7 +208,7 @@ const api = async (method, path, body) => {
 async function purgeWithRetry() {
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const purgeResp = await fetch("https://wikinews.ford-red.workers.dev/__admin/purge", {
+      const purgeResp = await fetch(`${SITE}/__admin/purge`, {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
         body: "{}",
@@ -197,6 +236,75 @@ if (!accountId) {
   accountId = accounts[0].id;
 }
 
+/** Post-deploy verification: the new version must actually be serving.
+ * Polls /sw.js until its render version matches the deployed bundle
+ * (propagation can lag), checks GET / and /__admin/status are reachable
+ * (a 404 from / is acceptable — the no-news shell legitimately 404s
+ * when both today and yesterday are missing on Wikipedia; only 5xx is
+ * a failure), and asserts the cron schedules survived the upload
+ * (they are a separate resource, not part of upload metadata). */
+async function verifyDeployment(expectedRenderVersion) {
+  const problems = [];
+  if (expectedRenderVersion) {
+    let seen = null;
+    for (let attempt = 0; attempt < 12 && seen !== expectedRenderVersion; attempt++) {
+      try {
+        const swResp = await fetch(`${SITE}/sw.js`, { signal: AbortSignal.timeout(15_000) });
+        if (swResp.ok) {
+          seen = (await swResp.text()).match(/const CACHE = "wikinews-v([0-9a-f]+)"/)?.[1] ?? null;
+        }
+      } catch { /* retry until attempts exhausted */ }
+      if (seen !== expectedRenderVersion && attempt < 11) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+      }
+    }
+    if (seen !== expectedRenderVersion) {
+      problems.push(`live /sw.js render version ${seen ?? "(unreadable)"} !== deployed ${expectedRenderVersion}`);
+    } else {
+      console.log(`verified live render version ${seen}`);
+    }
+  }
+  try {
+    const rootResp = await fetch(`${SITE}/`, { signal: AbortSignal.timeout(15_000) });
+    await rootResp.text();
+    if (rootResp.status >= 500) problems.push(`GET / returned ${rootResp.status}`);
+    const stResp = await fetch(`${SITE}/__admin/status`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!stResp.ok) {
+      problems.push(`GET /__admin/status returned ${stResp.status}`);
+    } else {
+      const stBody = await stResp.json().catch(() => null);
+      const todayUtc = new Date().toISOString().slice(0, 10);
+      if (stBody?.today !== todayUtc) {
+        problems.push(`GET /__admin/status today ${stBody?.today ?? "(missing)"} !== ${todayUtc}`);
+      }
+    }
+  } catch (e) {
+    problems.push(`live reachability check failed: ${String(e).slice(0, 200)}`);
+  }
+  try {
+    const sched = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/schedules`);
+    if (!Array.isArray(sched?.schedules)) {
+      problems.push("cron schedule response missing schedules array");
+    } else {
+      const crons = sched.schedules.map((s) => s?.cron).filter(Boolean);
+      for (const cron of expectedCrons) {
+        if (!crons.includes(cron)) {
+          problems.push(`cron schedule missing: ${cron} (live: ${crons.join(", ") || "none"})`);
+        }
+      }
+    }
+  } catch (e) {
+    problems.push(`cron schedule check failed: ${String(e).slice(0, 300)}`);
+  }
+  if (problems.length) {
+    throw new Error(`post-deploy verification failed:\n - ${problems.join("\n - ")}`);
+  }
+  console.log("post-deploy verification passed (render version, /, /__admin/status, cron schedules)");
+}
+
 // Rollback mode: redeploy a previous version at 100%, then purge.
 if (rollbackId) {
   await api("PUT", `/accounts/${accountId}/workers/scripts/wikinews/deployments`, {
@@ -207,6 +315,13 @@ if (rollbackId) {
   if (!(await purgeWithRetry()) && !allowStale) {
     console.error("rollback live but edge purge failed; manual purge may be needed");
     process.exit(1);
+  }
+  try {
+    await verifyDeployment(null);
+  } catch (e) {
+    console.error(String(e).slice(0, 1000));
+    console.error("rollback is live; verification failed — investigate before the next deploy");
+    if (!allowStale) process.exit(1);
   }
   process.exit(0);
 }
@@ -223,7 +338,7 @@ try {
 console.log(`previous version: ${previousVersionId ?? "(unknown)"}`);
 let liveRenderVersion = null;
 try {
-  const swResp = await fetch("https://wikinews.ford-red.workers.dev/sw.js", { signal: AbortSignal.timeout(15_000) });
+  const swResp = await fetch(`${SITE}/sw.js`, { signal: AbortSignal.timeout(15_000) });
   liveRenderVersion = (await swResp.text()).match(/const CACHE = "wikinews-v([0-9a-f]+)"/)?.[1] ?? null;
 } catch (e) {
   console.error(`live /sw.js lookup failed (will purge): ${String(e).slice(0, 200)}`);
@@ -257,11 +372,7 @@ console.log(`deployed version ${versionId} for git ${gitSha.slice(0, 9)} (${gitS
 // cache purge below (previous behaviour skipped it and still exited 0).
 try {
   await api("PATCH", `/accounts/${accountId}/workers/scripts/wikinews/script-settings`, {
-    observability: {
-      enabled: true,
-      issues: { enabled: true },
-      traces: { enabled: true, head_sampling_rate: 1 },
-    },
+    observability: observabilitySettings,
   });
   console.log("observability + issues settings applied");
 } catch (e) {
@@ -275,5 +386,14 @@ if (!needsPurge) {
   console.log(`render version unchanged (${renderVersion}); skipping edge purge (use --force-purge to flush)`);
 } else if (!(await purgeWithRetry())) {
   console.error("edge cache purge failed after deploy; manual purge may be needed");
+  if (!allowStale) process.exit(1);
+}
+// Verify the deployed version is actually serving before reporting
+// success. Failure = nonzero exit (version is live) unless --allow-stale.
+try {
+  await verifyDeployment(renderVersion);
+} catch (e) {
+  console.error(String(e).slice(0, 1000));
+  console.error("deployed version is live; verification failed — investigate before the next deploy");
   if (!allowStale) process.exit(1);
 }

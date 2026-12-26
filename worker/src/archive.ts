@@ -4,14 +4,6 @@
 
 import { MONTHS, START_ISO, allDayIsos, humanDate, slugForIso } from "./dates.js";
 
-export function buildSitemap(origin: string, todayIso: string): string {
-  const urls: string[] = [];
-  for (const iso of allDayIsos(new Date(`${todayIso}T00:00:00Z`))) {
-    urls.push(`<url><loc>${origin}/${slugForIso(iso)}</loc></url>`);
-  }
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`;
-}
-
 const SITEMAP_HEAD = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
 const SITEMAP_TAIL = `</urlset>\n`;
 
