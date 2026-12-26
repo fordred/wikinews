@@ -30,7 +30,8 @@ export function isoFromTitle(title: string): string | null {
   if (!m) return null;
   const month = MONTHS.indexOf(m[2]) + 1;
   if (!month) return null;
-  return `${m[1]}-${String(month).padStart(2, "0")}-${String(Number(m[3])).padStart(2, "0")}`;
+  const iso = `${m[1]}-${String(month).padStart(2, "0")}-${String(Number(m[3])).padStart(2, "0")}`;
+  return validIso(iso) ? iso : null;
 }
 
 export function slugForIso(iso: string): string {

@@ -34,7 +34,7 @@ function stripRefs(wt: string): string {
   }
   return out;
 }
-const LINK_RE = /\[\[([^\]|]{1,300})(?:\|([^\]]{0,1000}))?\]\]|\[(https?:\/\/[^\s\]]{1,2000})(?:[ \t]+([^\]]{0,1000}))?\]/g;
+const LINK_RE = /\[\[([^\]|]{1,300})(?:\|([^\]]{0,1000}))?\]\]|\[(https?:\/\/[^\s\]]{1,2000})(?:[ \t]+([^\]]{0,1000}))?\]|(https?:\/\/[^\s\]]{1,2000})/g;
 const HEADING_BOLD_RE = /^'''(.+)'''$/;
 function eqHeading(line: string): string | null {
   if (!line.startsWith("==")) return null;
@@ -62,7 +62,23 @@ function emphasis(escaped: string): string {
 }
 
 function encodeWikiTarget(target: string): string {
-  return encodeURIComponent(target.trim().replace(/ /g, "_"));
+  const clean = target.trim().replace(/ /g, "_");
+  const hash = clean.indexOf("#");
+  if (hash === -1) return encodeURIComponent(clean);
+  return `${encodeURIComponent(clean.slice(0, hash))}#${encodeURIComponent(clean.slice(hash + 1))}`;
+}
+
+/** Non-article namespaces rendered without a link. Returns the caption
+ * text to show (a File link's last pipe segment: [[File:X|thumb|Caption]]
+ * -> "Caption"), "" for a bare namespace link, or null if the target is a
+ * normal article link. */
+const DROPPED_NS_RE = /^(?:File|Image|Category|Template|Media|Module)\s*:/i;
+function droppedLinkText(target: string, display: string | undefined): string | null {
+  const page = target.split("#")[0].trim().replace(/_/g, " ");
+  if (!DROPPED_NS_RE.test(page)) return null;
+  if (display === undefined) return "";
+  const segments = display.split("|");
+  return segments[segments.length - 1] ?? "";
 }
 
 /** Accessible-name context for source links whose visible text is just the
@@ -101,10 +117,37 @@ function inline(text: string): string {
     const chunk = text.slice(last, m.index);
     out += emphasis(esc(chunk));
     plainBefore += chunk.replace(/'''|''/g, "") + " ";
+    let matchEnd = m.index + m[0].length;
     if (m[1] !== undefined) {
-      const display = (m[2] ?? m[1].replace(/_/g, " ")).replace(/'''|''/g, "");
-      out += `<a href="https://en.wikipedia.org/wiki/${encodeWikiTarget(m[1])}">${esc(display)}</a>`;
-      plainBefore += display;
+      const dropped = droppedLinkText(m[1], m[2]);
+      if (dropped !== null) {
+        const caption = dropped.replace(/'''|''/g, "");
+        out += esc(caption);
+        plainBefore += caption;
+      } else {
+        const display = (m[2] ?? m[1].replace(/_/g, " ")).replace(/'''|''/g, "");
+        out += `<a href="https://en.wikipedia.org/wiki/${encodeWikiTarget(m[1])}">${esc(display)}</a>`;
+        plainBefore += display;
+      }
+    } else if (m[5] !== undefined) {
+      // Bare URL: trailing sentence punctuation belongs to the prose, so
+      // give it back by ending this match before it (the next chunk picks
+      // it up). A ")" only counts as punctuation when unbalanced.
+      let url = m[5];
+      let trailing = "";
+      while (url.length > 0) {
+        const c = url[url.length - 1];
+        if (/[.,;:!?]/.test(c)) {
+          trailing = c + trailing;
+          url = url.slice(0, -1);
+        } else if (c === ")" && url.split(")").length - 1 > url.split("(").length - 1) {
+          trailing = c + trailing;
+          url = url.slice(0, -1);
+        } else break;
+      }
+      out += `<a href="${esc(url)}">${esc(url)}</a>`;
+      plainBefore += url;
+      matchEnd -= trailing.length;
     } else {
       const label = (m[4] ?? m[3]).replace(/'''|''/g, "").trim();
       let aria = "";
@@ -115,7 +158,7 @@ function inline(text: string): string {
       out += `<a href="${esc(m[3])}"${aria}>${esc(label)}</a>`;
       plainBefore += label;
     }
-    last = m.index + m[0].length;
+    last = matchEnd;
   }
   out += emphasis(esc(text.slice(last)));
   return out;
@@ -151,6 +194,42 @@ function stripComments(wt: string): string {
   return wt;
 }
 
+/** Drop wikitext table blocks ({| ... |}) entirely: this renderer has no
+ * table output, and leaking the {| / |} markup as prose is strictly worse.
+ * Prefix text before "{|" and suffix text after "|}" on the same line
+ * is preserved; a table-only line drops without leaving a blank line. */
+function stripTables(wt: string): string {
+  if (!wt.includes("{|")) return wt;
+  const out: string[] = [];
+  let inTable = false;
+  for (const line of wt.split("\n")) {
+    if (!inTable) {
+      const start = line.indexOf("{|");
+      if (start === -1) {
+        out.push(line);
+        continue;
+      }
+      const end = line.indexOf("|}", start + 2);
+      if (end !== -1) {
+        const joined = line.slice(0, start) + line.slice(end + 2);
+        if (joined.trim()) out.push(joined);
+        continue;
+      }
+      const before = line.slice(0, start);
+      if (before.trim()) out.push(before);
+      inTable = true;
+      continue;
+    }
+    const end = line.indexOf("|}");
+    if (end !== -1) {
+      inTable = false;
+      const rest = line.slice(end + 2);
+      if (rest.trim()) out.push(rest);
+    }
+  }
+  return out.join("\n");
+}
+
 export function stripTemplates(wt: string): string {
   // Cap iterations: adversarial deep nesting must not loop unboundedly.
   for (let i = 0; i < 20; i++) {
@@ -158,7 +237,7 @@ export function stripTemplates(wt: string): string {
     if (next === wt) break;
     wt = next;
   }
-  return stripComments(stripRefs(wt));
+  return stripTables(stripComments(stripRefs(wt)));
 }
 
 /** Render one day-page wikitext body to an HTML fragment. */
@@ -228,7 +307,10 @@ export function renderWikitext(wt: string): string {
     }
     const item = line.match(LIST_RE);
     if (item) {
-      const target = item[1].length;
+      // Clamp jumps: opening more than one <ul> at once would emit a
+      // nested <ul> with no parent <li> (invalid). "** x" as a first
+      // item therefore renders at depth 1.
+      const target = Math.min(item[1].length, depth + 1);
       if (target < depth) setDepth(target);
       else if (target > depth) setDepth(target);
       else closeLi();

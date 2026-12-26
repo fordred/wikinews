@@ -41,7 +41,19 @@ export async function revidOnly(title: string): Promise<number | null> {
   return page?.revisions?.[0]?.revid ?? null;
 }
 
-/** Full wikitext + revid for one day title, or null if it does not exist. */
+/** Wikitext exceeded the size guard. Distinct from "page does not exist":
+ * serving surfaces this as 502, never as a missing-day 404. */
+export class OversizedWikitextError extends Error {
+  readonly wikitextLength: number;
+  constructor(title: string, wikitextLength: number) {
+    super(`oversized wikitext for ${title}: ${wikitextLength} chars`);
+    this.name = "OversizedWikitextError";
+    this.wikitextLength = wikitextLength;
+  }
+}
+
+/** Full wikitext + revid for one day title, or null if it does not exist.
+ * Throws OversizedWikitextError when content exceeds the size guard. */
 export async function fetchContent(
   title: string,
 ): Promise<{ revid: number; wikitext: string; timestamp: string } | null> {
@@ -52,8 +64,7 @@ export async function fetchContent(
   const wikitext = rev?.slots?.main?.content;
   if (!rev || wikitext === undefined) return null;
   if (wikitext.length > 100_000) {
-    console.error("oversized wikitext for", title, wikitext.length);
-    return null;
+    throw new OversizedWikitextError(title, wikitext.length);
   }
   return { revid: rev.revid, wikitext, timestamp: rev.timestamp ?? "" };
 }
@@ -87,11 +98,20 @@ type CacheCtx = ExecutionContext & {
   cache?: { purge: (o: { tags: string[] }) => Promise<unknown> };
 };
 
-export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<void> {
+/** Returns true only when the purge actually ran. Callers must not advance
+ * the revid registry on false (the poller retries on the next tick). */
+export async function purgeTags(ctx: ExecutionContext, tags: string[]): Promise<boolean> {
+  const cache = (ctx as CacheCtx).cache;
+  if (!cache?.purge) {
+    console.error("cache purge unavailable (no ctx.cache.purge)", tags);
+    return false;
+  }
   try {
-    await (ctx as CacheCtx).cache?.purge({ tags });
+    await cache.purge({ tags });
+    return true;
   } catch (e) {
     console.error("cache purge failed", tags, String(e).slice(0, 200));
+    return false;
   }
 }
 
@@ -148,22 +168,25 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
 
   const tags: string[] = [];
   const warmIsos: string[] = [];
+  // Registry writes are deferred until the purge below succeeds: writing
+  // first would make a failed purge unretryable (the next poll would see
+  // reg === revid and skip). Purge-then-write may re-purge once if a KV
+  // write fails after a successful purge — harmless.
+  const pending: { iso: string; revid: number | null }[] = [];
   let sitemapDirty = false;
-  let changed = 0;
   for (const [title, revid] of latest) {
     const iso = isoFromTitle(title);
     if (!iso) continue;
     const reg = await getRegistryRev(env, iso);
     if (revid === null) {
       if (reg !== null) {
-        await env.KV.delete(`rev:${iso}`);
+        pending.push({ iso, revid: null });
         tags.push(`day-${iso}`);
-        changed++;
       }
       continue;
     }
     if (reg !== revid) {
-      await env.KV.put(`rev:${iso}`, String(revid));
+      pending.push({ iso, revid });
       tags.push(`day-${iso}`);
       if (iso >= yesterdayIso) {
         tags.push("current");
@@ -173,10 +196,11 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         tags.push("archive", "sitemap");
         sitemapDirty = true;
       }
-      changed++;
     }
   }
+  const changed = pending.length;
   const uniqueTags = [...new Set(tags)];
+  let purgedOk = uniqueTags.length === 0;
   if (uniqueTags.length) {
     // ctx.cache.purge from the scheduled handler does not reliably evict
     // entries in other PoPs (observed live 2026-12-25), so purge via the
@@ -200,9 +224,17 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
         console.error("purge endpoint failed", String(e).slice(0, 200));
       }
     }
-    if (!purgedViaEndpoint) await purgeTags(ctx, uniqueTags);
+    purgedOk = purgedViaEndpoint || (await purgeTags(ctx, uniqueTags));
   }
-  if (changed > 0) {
+  if (!purgedOk) {
+    console.error("purge failed; revid registry not updated, will retry next poll", uniqueTags);
+  } else {
+    for (const p of pending) {
+      if (p.revid === null) await env.KV.delete(`rev:${p.iso}`);
+      else await env.KV.put(`rev:${p.iso}`, String(p.revid));
+    }
+  }
+  if (changed > 0 && purgedOk) {
     try {
       await env.KV.put(
         "meta:lastpoll",
@@ -215,7 +247,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   // Warm the purged hot pages so the first visitor after an edit hits cache
   // instead of paying the upstream pull. Self-fetch invokes our own fetch
   // handler, whose response the platform stores.
-  if (sitemapDirty) {
+  if (sitemapDirty && purgedOk) {
     try {
       await env.KV.put("meta:sitemap", buildSitemap(SITE_ORIGIN, todayIso));
       await env.KV.put("meta:sitemap-date", todayIso);
@@ -223,7 +255,7 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       console.error("sitemap store failed", String(e).slice(0, 200));
     }
   }
-  for (const iso of warmIsos.slice(0, 2)) {
+  for (const iso of purgedOk ? warmIsos.slice(0, 2) : []) {
     try {
       const r = await selfFetch(env, `${SITE_ORIGIN}/${slugForIso(iso)}`, { headers: { "user-agent": UA } });
       await r.text();
@@ -234,5 +266,5 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
       console.error("warm failed", iso, String(e).slice(0, 200));
     }
   }
-  return { kind: "poll", rcEvents: rcCount, checked: latest.size, changed, purgedTags: uniqueTags.length, warmed: Math.min(warmIsos.length, 2) };
+  return { kind: "poll", rcEvents: rcCount, checked: latest.size, changed, purgedTags: uniqueTags.length, warmed: purgedOk ? Math.min(warmIsos.length, 2) : 0 };
 }

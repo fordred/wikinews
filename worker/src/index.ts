@@ -9,7 +9,7 @@
 //   /sw.js (service worker), POST /__admin/purge (token-gated).
 
 import { renderWikitext } from "./render.js";
-import { fetchContent, pollInvalidator, purgeTags, revidOnly, textLength } from "./ingest.js";
+import { OversizedWikitextError, fetchContent, pollInvalidator, purgeTags, revidOnly, textLength } from "./ingest.js";
 import { NAV_CSS, navHtml } from "./nav.js";
 import {
   buildSitemap, parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
@@ -216,34 +216,67 @@ async function handleAdminPurge(request: Request, env: Env, ctx: ExecutionContex
   }
   let tags: string[] = [];
   let urls: string[] = [];
+  let body: { tags?: unknown; days?: unknown; urls?: unknown };
   try {
-    const body = (await request.json()) as { tags?: unknown; days?: unknown; urls?: unknown } | null;
-    if (Array.isArray(body?.tags) && body.tags.length) {
+    const parsed: unknown = await request.json();
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return Response.json({ error: "request body must be a JSON object" }, { status: 400, headers: sec({}) });
+    }
+    body = parsed as { tags?: unknown; days?: unknown; urls?: unknown };
+  } catch (e) {
+    console.error("admin purge: invalid JSON body", String(e).slice(0, 200));
+    return Response.json({ error: "invalid JSON body" }, { status: 400, headers: sec({}) });
+  }
+  for (const key of ["tags", "days", "urls"] as const) {
+    if (body[key] !== undefined && !Array.isArray(body[key])) {
+      return Response.json({ error: `${key} must be an array` }, { status: 400, headers: sec({}) });
+    }
+  }
+  const hasSelector = body.tags !== undefined || body.days !== undefined || body.urls !== undefined;
+  if (!hasSelector) {
+    // Explicit {} = purge everything tagged wikinews (deploy-time flush).
+    tags = ["wikinews"];
+  } else {
+    if (Array.isArray(body.tags)) {
       tags = body.tags.filter((t): t is string => typeof t === "string").slice(0, 100);
-    } else if (Array.isArray(body?.days) && body.days.length) {
+    } else if (Array.isArray(body.days)) {
       tags = body.days
         .filter((d): d is string => typeof d === "string")
         .map((d) => `day-${d}`)
         .slice(0, 100);
     }
-    if (Array.isArray(body?.urls) && body.urls.length) {
+    if (Array.isArray(body.urls)) {
       const origin = new URL(request.url).origin;
       urls = body.urls
         .filter((u): u is string => typeof u === "string")
         .map((u) => (u.startsWith("/") ? `${origin}${u}` : u))
         .slice(0, 100);
     }
-  } catch (e) {
-    console.error("admin purge: invalid JSON body, defaulting to wikinews tag", String(e).slice(0, 200));
-  }
-  if (!tags.length && !urls.length) tags = ["wikinews"];
-  if (tags.length) await purgeTags(ctx, tags);
-  if (urls.length) {
-    try {
-      await (ctx as ExecutionContext & { cache?: { purge: (o: { urls: string[] }) => Promise<unknown> } }).cache?.purge({ urls });
-    } catch (e) {
-      console.error("admin purge by URL failed", String(e).slice(0, 200));
+    if (!tags.length && !urls.length) {
+      return Response.json(
+        { error: "empty purge request: provide non-empty tags, days, or urls (or {} to purge all)" },
+        { status: 400, headers: sec({}) },
+      );
     }
+  }
+  let purgeFailed = false;
+  if (tags.length && !(await purgeTags(ctx, tags))) purgeFailed = true;
+  if (urls.length) {
+    const urlCache = (ctx as ExecutionContext & { cache?: { purge: (o: { urls: string[] }) => Promise<unknown> } }).cache;
+    if (!urlCache?.purge) {
+      console.error("admin purge by URL unavailable (no ctx.cache.purge)", urls);
+      purgeFailed = true;
+    } else {
+      try {
+        await urlCache.purge({ urls });
+      } catch (e) {
+        console.error("admin purge by URL failed", String(e).slice(0, 200));
+        purgeFailed = true;
+      }
+    }
+  }
+  if (purgeFailed) {
+    return Response.json({ error: "cache purge failed", purged: tags, purgedUrls: urls }, { status: 502, headers: sec({}) });
   }
   return Response.json({ purged: tags, purgedUrls: urls }, { headers: sec({}) });
 }
@@ -512,7 +545,11 @@ export default {
         });
       } catch (e) {
         upstreamFailed = true;
-        console.error("upstream fetch failed", title, String(e).slice(0, 200));
+        if (e instanceof OversizedWikitextError) {
+          console.error("oversized wikitext", title, e.wikitextLength);
+        } else {
+          console.error("upstream fetch failed", title, String(e).slice(0, 200));
+        }
         continue;
       }
     }

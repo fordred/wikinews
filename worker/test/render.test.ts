@@ -109,6 +109,65 @@ test("parseRoute accepts home, short and long dates, rejects junk", () => {
   assert.equal(parseRoute("/feed.xml"), null);
 });
 
+test("File links render caption only, no wikimedia file link", () => {
+  const html = renderWikitext("* see [[File:Map.jpg|thumb|A map]] for context and more words here\n");
+  assert.ok(!html.includes("File%3A"), html);
+  assert.ok(!html.includes("thumb|"), html);
+  assert.match(html, /A map/);
+  const noCaption = renderWikitext("* see [[File:Map.jpg]] for context and more words here now\n");
+  assert.ok(!noCaption.includes("Map.jpg"), noCaption);
+});
+
+test("Category links render nothing", () => {
+  const html = renderWikitext("* some sufficiently long news text [[Category:Stuff]] here\n");
+  assert.ok(!html.includes("Category"), html);
+  assert.ok(!html.includes("Stuff"), html);
+});
+
+test("fragment links keep the # separator unencoded", () => {
+  const html = renderWikitext("* see [[Foo#Bar|Foo section]] for context and more words here\n");
+  assert.match(html, /href="https:\/\/en\.wikipedia\.org\/wiki\/Foo#Bar"/);
+  assert.ok(!html.includes("Foo%23Bar"), html);
+});
+
+test("deep first list item clamps to depth 1 (no bare nested <ul>)", () => {
+  const html = renderWikitext("** deep item with sufficiently long text here\n");
+  assert.match(html, /^<ul><li>deep item/);
+  assert.ok(!html.includes("<ul><ul>"), html);
+  const jump = renderWikitext("* outer item with long text here\n*** inner item with long text\n");
+  assert.ok(!jump.includes("<ul><ul>"), jump);
+  assert.match(jump, /<li>outer item with long text here<ul><li>inner item/);
+});
+
+test("wikitext tables are dropped without leaking markup", () => {
+  const html = renderWikitext("before text here\n{| class=\"wikitable\"\n| cell text\n|}\nafter text here\n");
+  assert.ok(!html.includes("{|"), html);
+  assert.ok(!html.includes("|}"), html);
+  assert.ok(!html.includes("cell text"), html);
+  assert.match(html, /before text here/);
+  assert.match(html, /after text here/);
+  const inlineTable = renderWikitext("before {| x |} after with sufficiently long text\n");
+  assert.ok(!inlineTable.includes("{|"), inlineTable);
+  assert.match(inlineTable, /before\s+after/);
+});
+
+test("bare URLs linkify without swallowing trailing punctuation", () => {
+  const html = renderWikitext("* see https://example.com/story. More text follows here now\n");
+  assert.match(html, /<a href="https:\/\/example\.com\/story">https:\/\/example\.com\/story<\/a>\./);
+  assert.ok(!html.includes("story.\""), html);
+  const paren = renderWikitext("* see (https://example.com/a_(b)) for more details and text\n");
+  assert.match(paren, /<a href="https:\/\/example\.com\/a_\(b\)">/);
+  assert.match(paren, /<\/a>\) for more/);
+});
+
+test("isoFromTitle rejects impossible calendar dates", () => {
+  assert.equal(isoFromTitle("Portal:Current events/2026 February 30"), null);
+  assert.equal(isoFromTitle("Portal:Current events/2025 February 29"), null);
+  assert.equal(isoFromTitle("Portal:Current events/2024 February 29"), "2024-02-29");
+  assert.equal(isoFromTitle("Portal:Current events/2026 December 0"), null);
+  assert.equal(isoFromTitle("Portal:Current events/2026 December 32"), null);
+});
+
 test("comment stripping loops to a fixpoint (recombination)", () => {
   assert.equal(stripTemplates("<!-<!--x-->-evil-->hello"), "hello");
 });

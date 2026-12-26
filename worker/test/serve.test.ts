@@ -258,14 +258,15 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(res.headers.get("cache-tag"), `wikinews,day-${todayIso}`);
     });
 
-    await t.test("oversized wikitext is treated as missing (404)", async () => {
+    await t.test("oversized wikitext surfaces as 502, not missing-day 404", async () => {
       resetStub();
       pages = { [yesterdayTitle]: { revid: 200, content: "x".repeat(100_001) } };
       const { ctx } = fakeCtx();
       const res = await worker.fetch(
-        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`), env(), ctx,
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`),
+        env(), ctx,
       );
-      assert.equal(res.status, 404);
+      assert.equal(res.status, 502);
     });
 
     await t.test("cacheControlFor hot vs historical", () => {
@@ -324,6 +325,51 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
         authedEnv, ctx,
       );
       assert.equal(statusWrong.status, 403);
+
+      // Malformed bodies must not default to a full wikinews purge.
+      const purgesBefore = purges.length;
+      for (const badBody of ["not-json", JSON.stringify({ tags: "wikinews" }), JSON.stringify({ tags: [] }), JSON.stringify([1, 2])]) {
+        const bad = await worker.fetch(
+          new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
+            method: "POST",
+            headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+            body: badBody,
+          }),
+          authedEnv, ctx,
+        );
+        assert.equal(bad.status, 400, badBody);
+      }
+      assert.equal(purges.length, purgesBefore);
+
+      // Explicit {} still purges all wikinews-tagged entries (deploy flush).
+      const flush = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
+          method: "POST",
+          headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+          body: "{}",
+        }),
+        authedEnv, ctx,
+      );
+      assert.equal(flush.status, 200);
+      assert.deepEqual(purges[purges.length - 1], ["wikinews"]);
+    });
+
+    await t.test("admin purge reports 502 when cache purge fails", async () => {
+      resetStub();
+      const authedEnv = { KV: new FakeKV(), ADMIN_TOKEN: "test-token" } as never;
+      const failCtx = {
+        waitUntil() {},
+        cache: { purge: async () => { throw new Error("purge boom"); } },
+      } as never;
+      const res = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
+          method: "POST",
+          headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+          body: JSON.stringify({ tags: ["wikinews"] }),
+        }),
+        authedEnv, failCtx,
+      );
+      assert.equal(res.status, 502);
     });
 
     await t.test("pollinator dedupes via registry and purges only changes", async () => {
@@ -415,6 +461,30 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(selfCalls.some((c) => c.url === "https://wikinews.ford-red.workers.dev/__admin/purge" && c.method === "POST" && c.auth === "Bearer test-token"));
       assert.ok(selfCalls.some((c) => c.method === "GET" && c.url.includes(slugForIso(yesterdayIso))));
       assert.ok(!fetchUrls.some((u) => u.includes("__admin/purge")));
+    });
+
+    await t.test("pollinator retries purge when cache purge fails (registry not advanced)", async () => {
+      resetStub();
+      pages = { [yesterdayTitle]: { revid: 200, content: wt("retry") } };
+      const kv = new FakeKV();
+      kv.map.set(`rev:${yesterdayIso}`, "199");
+      const failCtx = {
+        waitUntil() {},
+        cache: { purge: async () => { throw new Error("purge boom"); } },
+      } as never;
+      const r1 = await pollInvalidator({ KV: kv } as never, failCtx);
+      assert.equal(r1.changed, 1);
+      assert.equal(r1.warmed, 0);
+      assert.equal(kv.map.get(`rev:${yesterdayIso}`), "199");
+
+      const { ctx, purges } = fakeCtx();
+      const r2 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r2.changed, 1);
+      assert.equal(kv.map.get(`rev:${yesterdayIso}`), "200");
+      assert.ok(purges.flat().includes(`day-${yesterdayIso}`));
+
+      const r3 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r3.changed, 0);
     });
 
     await t.test("scheduled logs the poll result only when something changed", async () => {
