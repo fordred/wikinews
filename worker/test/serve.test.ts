@@ -167,6 +167,8 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok((nfRes.headers.get("content-security-policy") ?? "").includes(`'sha256-${nfHash}'`), "CSP must carry the NOT_FOUND style hash");
       assert.match(nfBody, /<link rel="icon" href="data:image\/svg\+xml,/);
       assert.match(res.headers.get("permissions-policy") ?? "", /camera=\(\)/);
+      assert.match(res.headers.get("permissions-policy") ?? "", /browsing-topics=\(\)/);
+      assert.match(res.headers.get("permissions-policy") ?? "", /usb=\(\)/);
       assert.match(csp, /require-trusted-types-for 'script'/);
       assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=31536000/);
       assert.equal(res.headers.get("cross-origin-opener-policy"), "same-origin");
@@ -183,6 +185,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /min-block-size:44px/);
       assert.ok(!body.includes("aria-disabled="));
       assert.match(body, /<meta property="og:description" content="News for /);
+      assert.match(body, /<meta name="twitter:card" content="summary">/);
       assert.match(res.headers.get("etag") ?? "", /^"\d+-\d{4}-\d{2}-\d{2}-r[0-9a-f]+"$/);
       // Derived render version: the SW cache name and the day-page ETag
       // suffix are the same value, so both bust together on output changes.
@@ -198,7 +201,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const res = await worker.fetch(
         new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}?x=1`), env(), ctx,
       );
-      assert.equal(res.status, 302);
+      assert.equal(res.status, 301);
       assert.equal(res.headers.get("location"), `/${slugForIso(yesterdayIso)}`);
       assert.equal(fetchUrls.length, 0);
 
@@ -206,8 +209,28 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const evil = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev//evil.example/?x=1"), env(), ctx,
       );
-      assert.equal(evil.status, 302);
+      assert.equal(evil.status, 301);
       assert.equal(evil.headers.get("location"), "/evil.example/");
+    });
+
+    await t.test("day URL aliases redirect to the canonical slug", async () => {
+      resetStub();
+      pages = { [yesterdayTitle]: { revid: 200, content: wt("alpha") } };
+      const { ctx } = fakeCtx();
+      for (const alias of [`/${yesterdayIso}`, `/${slugForIso(yesterdayIso)}.html`, `/${yesterdayIso}.html`]) {
+        const res = await worker.fetch(new Request(`https://wikinews.ford-red.workers.dev${alias}`), env(), ctx);
+        assert.equal(res.status, 301, alias);
+        assert.equal(res.headers.get("location"), `/${slugForIso(yesterdayIso)}`, alias);
+      }
+      assert.equal(fetchUrls.length, 0);
+      const canonicalRes = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`), env(), ctx,
+      );
+      assert.equal(canonicalRes.status, 200);
+      const post = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${yesterdayIso}`, { method: "POST" }), env(), ctx,
+      );
+      assert.equal(post.status, 405);
     });
 
     await t.test("canonical origin is pinned regardless of request host", async () => {
@@ -453,6 +476,23 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       for (const cc of [cacheControlFor(todayIso, todayIso), cdnCacheControlFor(todayIso, todayIso)]) {
         assert.doesNotMatch(cc, /s-maxage/);
       }
+    });
+
+    await t.test("robots and no-news responses carry no s-maxage", async () => {
+      resetStub();
+      const { ctx } = fakeCtx();
+      const robots = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/robots.txt"), env(), ctx,
+      );
+      assert.doesNotMatch(robots.headers.get("cache-control") ?? "", /s-maxage/);
+      assert.equal(robots.headers.get("cloudflare-cdn-cache-control"), "public, max-age=86400");
+      const futureIso = isoForDate(new Date(dateFromIso(todayIso).getTime() + 2 * 86_400_000));
+      const miss = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(futureIso)}`), env(), ctx,
+      );
+      assert.equal(miss.status, 404);
+      assert.doesNotMatch(miss.headers.get("cache-control") ?? "", /s-maxage/);
+      assert.equal(miss.headers.get("cloudflare-cdn-cache-control"), "public, max-age=60");
     });
 
     await t.test("admin purge requires the env token", async () => {

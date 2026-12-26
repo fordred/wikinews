@@ -30,7 +30,7 @@ const SECURITY_HEADERS: Record<string, string> = {
     "default-src 'none'; script-src 'sha256-q29nsannLNL2BqpjDEuFV+wCItAhTGks9pnjSu5eJPU='; worker-src 'self'; style-src 'sha256-kEMeovc0BSMqK6OFJAerVphIMadFaEbxSix7CUaPUTo=' 'sha256-bdKu6YYHYNOaRYxWcwqXxAb5NluByZxSmWKUMCex3bA='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types default",
   "x-content-type-options": "nosniff",
   "referrer-policy": "same-origin",
-  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+  "permissions-policy": "accelerometer=(), browsing-topics=(), camera=(), clipboard-read=(), clipboard-write=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=(), xr-spatial-tracking=()",
   // preload is inert until ford-red.workers.dev is submitted to the browser
   // preload lists (hstspreload.org); token present declares intent.
   "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
@@ -77,6 +77,7 @@ function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: stri
     `<meta property="og:url" content="${origin}/${slugForIso(iso)}">` +
     `<meta property="og:title" content="Wikipedia news — ${humanDate(iso)}">` +
     `<meta property="og:description" content="${desc}">` +
+    `<meta name="twitter:card" content="summary">` +
     `<title>Wikipedia news — ${humanDate(iso)}</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body>${navHtml(iso, currentIso)}<main>${bodyHtml}</main>` +
     `<footer>${updated}Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
@@ -98,6 +99,7 @@ function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string, orig
     `<meta property="og:url" content="${origin}${path}">` +
     `<meta property="og:title" content="${title} — Wikipedia news archive">` +
     `<meta property="og:description" content="${desc}">` +
+    `<meta name="twitter:card" content="summary">` +
     `<title>${title} — Wikipedia news archive</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body><nav><span>${leftHtml}</span><h1 class="dt">${title}</h1>` +
     `<span class="next"><a href="/archive">Archive</a></span></nav>` +
@@ -542,7 +544,8 @@ function handleRobots(request: Request, origin: string): Response {
   const headers = sec({
     "content-type": "text/plain; charset=utf-8",
     etag,
-    "cache-control": "public, max-age=86400, s-maxage=86400",
+    "cache-control": "public, max-age=86400",
+    "cloudflare-cdn-cache-control": "public, max-age=86400",
     "cache-tag": "wikinews,robots",
   });
   if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
@@ -584,7 +587,8 @@ function noNewsResponse(iso: string, todayIso: string, origin: string, method: s
   const headers = sec({
     "content-type": "text/html; charset=utf-8",
     etag,
-    "cache-control": "public, max-age=60, s-maxage=60",
+    "cache-control": "public, max-age=60",
+    "cloudflare-cdn-cache-control": "public, max-age=60",
     "cache-tag": `wikinews,day-${iso}`,
   });
   // "*" matches only existing representations; this 404 must not 304 on
@@ -602,6 +606,23 @@ export default {
     if (url.pathname === "/__admin/purge") {
       return handleAdminPurge(request, env, ctx);
     }
+    if (request.method === "GET" || request.method === "HEAD") {
+      // Canonical day URLs are the short slug (the form canonical/OG tags
+      // and the sitemap emit). The long ISO and .html forms parse to the
+      // same day but are separate cache entries serving duplicate 200s;
+      // redirect them permanently instead of relying on rel=canonical.
+      // Runs before the query-string strip below, so alias+query hops once.
+      const dayRoute = parseRoute(url.pathname);
+      if (dayRoute && "iso" in dayRoute) {
+        const canonical = `/${slugForIso(dayRoute.iso)}`;
+        if (url.pathname !== canonical) {
+          return new Response(null, {
+            status: 301,
+            headers: sec({ location: canonical, "cache-control": "public, max-age=86400" }),
+          });
+        }
+      }
+    }
     if (
       (request.method === "GET" || request.method === "HEAD") &&
       url.search &&
@@ -611,7 +632,7 @@ export default {
       // "//evil.example/?x=1", backslash-normalised by the URL parser)
       // would otherwise become a scheme-relative off-origin redirect.
       const location = `/${url.pathname.replace(/^\/+/, "")}`;
-      return new Response(null, { status: 302, headers: sec({ location, "cache-control": "no-store" }) });
+      return new Response(null, { status: 301, headers: sec({ location, "cache-control": "public, max-age=86400" }) });
     }
     if (url.pathname === "/sw.js") {
       if (request.method !== "GET" && request.method !== "HEAD") {
