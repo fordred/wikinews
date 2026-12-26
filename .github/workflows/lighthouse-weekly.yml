@@ -62,25 +62,4 @@ jobs:
           done
 
       - name: Assert category scores and zero-score audits
-        run: |
-          python3 - <<'PY'
-          import glob, json, sys
-          failed = False
-          for path in sorted(glob.glob("/tmp/lh/*.json")):
-              d = json.load(open(path))
-              r = d.get("lighthouseResult") or d  # LH13 emits the result at top level
-              print(f"== {r.get('finalDisplayedUrl', path)}")
-              for name in ["performance", "accessibility", "best-practices", "seo"]:
-                  score = r["categories"][name]["score"]
-                  print(f"  {name}: {None if score is None else round(score * 100)}")
-                  if score is None or score < 0.90:
-                      failed = True
-              for aid, a in r["audits"].items():
-                  if a.get("score") == 0 and a.get("scoreDisplayMode") in ("binary", "numeric"):
-                      print(f"  failing audit: {aid} — {a.get('title')}")
-                      failed = True
-          if failed:
-              print("Lighthouse gate FAILED")
-              sys.exit(1)
-          print("Lighthouse gate OK")
-          PY
+        run: python3 scripts/lighthouse_gate.py /tmp/lh/1.json /tmp/lh/2.json

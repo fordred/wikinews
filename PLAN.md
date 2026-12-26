@@ -252,7 +252,11 @@ skip the packet cost. External links are constrained to http(s).
   weekly `lighthouse-weekly` (lab CWV/scored-audit regression gate
   against the live site — no client RUM, by design);
   `deploy` job (auto-deploy on main pushes after all test jobs pass,
-  worker-path-filtered via the deployed-commit annotation).
+  worker-path-filtered via the deployed-commit annotation). Remaining
+  workflow logic lives in scripts, runnable locally:
+  `scripts/check_deploy_parity.py` (deploy dry-run parity),
+  `scripts/runtime-smoke.sh` (workerd smoke), and
+  `scripts/lighthouse_gate.py` (weekly gate).
 
 ## Deploy notes
 

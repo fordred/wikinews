@@ -52,35 +52,14 @@ jobs:
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           sarif_file: worker/eslint-results.sarif
-      # Deploy script: syntax + dry-run metadata (uses pinned local esbuild).
-      - name: Check scripts and deploy dry-run
+      # Deploy script: syntax + dry-run metadata parity (uses pinned
+      # local esbuild; parity logic in scripts/check_deploy_parity.py).
+      - name: Check scripts and deploy dry-run parity
         working-directory: .
         run: |
           node --check scripts/deploy.mjs
           node --check scripts/check-sw.mjs
-          node scripts/deploy.mjs --dry-run --allow-dirty > /tmp/deploy-dry-run.json
-          # Parity: upload metadata must be derived from wrangler.jsonc,
-          # never hand-mirrored in deploy.mjs (a drifted binding/cache/
-          # cron value would silently ship a different Worker config).
-          python3 - <<'PY'
-          import json
-          dry = json.load(open("/tmp/deploy-dry-run.json"))
-          config = json.load(open("worker/wrangler.jsonc"))
-          meta = dry["metadata"]
-          bindings = {b["name"]: b for b in meta["bindings"]}
-          kv_cfg = next(n for n in config["kv_namespaces"] if n["binding"] == "KV")
-          assert bindings["KV"] == {"type": "kv_namespace", "name": "KV", "namespace_id": kv_cfg["id"]}, bindings.get("KV")
-          assert bindings["SELF"] == {"type": "service", "name": "SELF", "service": "wikinews"}, bindings.get("SELF")
-          assert bindings["ADMIN_TOKEN"]["type"] == "secret_text", bindings.get("ADMIN_TOKEN")
-          rl_cfg = config["ratelimits"][0]
-          assert bindings["ADMIN_LIMITER"] == {"type": "ratelimit", "name": rl_cfg["name"], "namespace_id": str(rl_cfg["namespace_id"]), "simple": rl_cfg["simple"]}, bindings.get("ADMIN_LIMITER")
-          assert meta["cache_options"] == {"enabled": config["cache"]["enabled"], "cross_version_cache": config["cache"]["cross_version_cache"]}, meta["cache_options"]
-          assert meta.get("placement") == config.get("placement"), meta.get("placement")
-          assert meta["compatibility_date"] == config["compatibility_date"], meta.get("compatibility_date")
-          assert dry["crons"] == config["triggers"]["crons"], dry.get("crons")
-          assert dry["site"] == "https://wikinews.ford-red.workers.dev", dry.get("site")
-          print("deploy dry-run metadata parity OK")
-          PY
+          python3 scripts/check_deploy_parity.py
 
   python:
     runs-on: ubuntu-latest
@@ -127,38 +106,11 @@ jobs:
           cache: npm
           cache-dependency-path: worker/package-lock.json
       - run: npm ci
-      # Real Worker runtime: fetch routes + scheduled handler via wrangler dev.
+      # Real Worker runtime: fetch routes + scheduled handler via
+      # wrangler dev (logic + log-on-failure in scripts/runtime-smoke.sh).
       - name: Runtime smoke against wrangler dev
-        env:
-          ADMIN_TOKEN: smoke-token
-        run: |
-          npx wrangler dev --port 8799 --test-scheduled > /tmp/wrangler-dev.log 2>&1 &
-          echo $! > /tmp/wrangler.pid
-          ok=""
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:8799/robots.txt > /dev/null; then ok=1; break; fi
-            sleep 2
-          done
-          if [ -z "$ok" ]; then echo "wrangler dev did not come up"; cat /tmp/wrangler-dev.log; exit 1; fi
-          curl -sf http://127.0.0.1:8799/robots.txt | grep -q "Sitemap:"
-          curl -sf http://127.0.0.1:8799/robots.txt | grep -q "Disallow: /__admin/"
-          # Network-free render paths in the real runtime: archive pages are
-          # pure date math, and a far-future date renders the no-news shell
-          # without any upstream call.
-          curl -sf http://127.0.0.1:8799/archive | grep -q ">2002<"
-          curl -sf http://127.0.0.1:8799/archive/2026 | grep -q ">2026<"
-          test "$(curl -s -o /tmp/no-news.html -w '%{http_code}' http://127.0.0.1:8799/990101)" = "404"
-          grep -q "No news for this date." /tmp/no-news.html
-          grep -q '<span class="dis">Tomorrow →</span>' /tmp/no-news.html
-          curl -sf -D - http://127.0.0.1:8799/sw.js -o /dev/null | grep -qi "content-security-policy: default-src 'none'; connect-src 'self'"
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8799/__admin/status)" = "403"
-          curl -sf -H "Authorization: Bearer smoke-token" http://127.0.0.1:8799/__admin/status | grep -q '"today"'
-          test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8799/__scheduled?cron=*%20*%20*%20*%20*")" = "200"
-      - name: Stop wrangler dev and dump log on failure
-        if: always()
-        run: |
-          kill "$(cat /tmp/wrangler.pid 2>/dev/null)" 2>/dev/null || true
-          if [ "${{ job.status }}" != "success" ]; then cat /tmp/wrangler-dev.log || true; fi
+        working-directory: .
+        run: bash scripts/runtime-smoke.sh
 
   # Deploys only on main pushes, only after every job above passes
   # (needs), and only when worker-affecting paths changed since the
