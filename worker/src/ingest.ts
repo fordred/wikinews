@@ -249,8 +249,14 @@ export async function pollInvalidator(env: Env, ctx: ExecutionContext): Promise<
   // handler, whose response the platform stores.
   if (sitemapDirty && purgedOk) {
     try {
-      await env.KV.put("meta:sitemap", buildSitemap(SITE_ORIGIN, todayIso));
-      await env.KV.put("meta:sitemap-date", todayIso);
+      // Sitemap content depends only on today's date, not the revid: skip
+      // the rebuild (9k-URL string) and the KV writes when this date is
+      // already stored — today's page may change many times a day.
+      // handleSitemap also regenerates lazily on a miss regardless.
+      if ((await env.KV.get("meta:sitemap-date")) !== todayIso) {
+        await env.KV.put("meta:sitemap", buildSitemap(SITE_ORIGIN, todayIso));
+        await env.KV.put("meta:sitemap-date", todayIso);
+      }
     } catch (e) {
       console.error("sitemap store failed", String(e).slice(0, 200));
     }

@@ -327,6 +327,18 @@ export function renderWikitext(wt: string): string {
   return out.join("");
 }
 
+/** Fingerprint of everything in this module that determines rendered output:
+ * helper function bodies plus the module-level regex patterns (referenced by
+ * name inside the functions, so their sources aren't in the bodies).
+ * index.ts folds this into the derived render version. When adding a helper,
+ * list it here; wiring a new helper into renderWikitext also changes
+ * renderWikitext's own source, so an omission still busts the version. */
+export const RENDER_SOURCE = [
+  TEMPLATE_RE.source, LINK_RE.source, HEADING_BOLD_RE.source, LIST_RE.source, DROPPED_NS_RE.source,
+  stripRefs, eqHeading, esc, emphasis, encodeWikiTarget, droppedLinkText, linkContext,
+  inline, stripComments, stripTables, stripTemplates, renderWikitext,
+].map((f) => f.toString()).join("\n");
+
 export const DAY_TITLE_RE = /^Portal:Current events\/\d{4} (January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}$/;
 
 export interface RcEvent {

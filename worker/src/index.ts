@@ -8,7 +8,7 @@
 // - Routes: / (today), /YYMMDD, /YYYY-MM-DD, /archive[/YYYY[-MM]],
 //   /sw.js (service worker), POST /__admin/purge (token-gated).
 
-import { renderWikitext } from "./render.js";
+import { renderWikitext, RENDER_SOURCE } from "./render.js";
 import { OversizedWikitextError, fetchContent, pollInvalidator, purgeTags, revidOnly, textLength } from "./ingest.js";
 import { NAV_CSS, navHtml } from "./nav.js";
 import {
@@ -94,12 +94,14 @@ const NOT_FOUND =
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
   `<body><main><h1>Not found</h1><p>No news for that date.</p></main>${SW_REGISTER}</body></html>`;
 
-// Bump when rendered output (HTML/CSS/SW) changes: day-page ETags embed it
-// so revalidation cannot pair new headers with a stale cached body, and
-// the SW cache name derives from it so old precaches are evicted.
-const RENDER_VERSION = 3;
-const SW_CACHE = `wikinews-v${RENDER_VERSION}`;
-const SW_JS = `const CACHE = "${SW_CACHE}";
+// Derived render version: FNV-1a over every input that determines rendered
+// output (shell CSS/templates, SW logic, renderer sources), so day-page
+// ETags and the SW cache name bust automatically when output changes —
+// revalidation can never pair new headers with a stale cached body, and
+// there is no manual version bump to forget. Archive pages carry their own
+// content-hash ETags and don't need it. An edit to any input changes this
+// value; a one-time cache bust on refactors is harmless.
+const SW_LOGIC = `
 self.addEventListener("install", (e) => {
   e.waitUntil((async () => {
     const c = await caches.open(CACHE);
@@ -138,6 +140,13 @@ self.addEventListener("fetch", (e) => {
   })());
 });
 `;
+
+const RENDER_VERSION = fnv1a(
+  CSS + NAV_CSS + SW_REGISTER + SW_LOGIC + RENDER_SOURCE +
+  wrapPage.toString() + navHtml.toString() + humanDate.toString() + slugForIso.toString(),
+);
+const SW_CACHE = `wikinews-v${RENDER_VERSION}`;
+const SW_JS = `const CACHE = "${SW_CACHE}";${SW_LOGIC}`;
 
 export function cacheControlFor(iso: string, todayIso: string): string {
   const hot = iso >= isoMinusDays(todayIso, 1);
@@ -420,20 +429,6 @@ export default {
     ) {
       return new Response(null, { status: 302, headers: sec({ location: url.pathname }) });
     }
-    const googleFile = url.pathname.match(/^\/google[0-9A-Za-z]{10,80}\.html$/);
-    if (googleFile) {
-      if (request.method !== "GET" && request.method !== "HEAD") {
-        return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
-      }
-      const filename = url.pathname.slice(1);
-      return new Response(request.method === "HEAD" ? null : `google-site-verification: ${filename}`, {
-        headers: sec({
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "public, max-age=0, s-maxage=0, must-revalidate",
-          "cache-tag": "wikinews",
-        }),
-      });
-    }
     if (url.pathname === "/sw.js") {
       if (request.method !== "GET" && request.method !== "HEAD") {
         return new Response("Method not allowed", { status: 405, headers: sec({ allow: "GET, HEAD" }) });
@@ -506,25 +501,29 @@ export default {
       const title = titleForIso(iso);
       const tags = ["wikinews", `day-${iso}`, ...("home" in route ? ["current"] : [])];
       try {
-        // Conditional requests (browser or platform revalidation) and HEAD
-        // use a cheap revid-only check first; plain misses go straight to
-        // the single content fetch, which also returns the revid.
-        if (conditional || request.method === "HEAD") {
+        // Conditional GETs (browser or platform revalidation) use a cheap
+        // revid-only check first, answering 304 without a content fetch.
+        // HEAD deliberately skips it: a revid alone cannot distinguish an
+        // empty shell (page created, no news yet — GET 404s) from a real
+        // page, so HEAD takes the content path below (guard included) and
+        // returns headers only. Plain misses likewise go straight to the
+        // single content fetch, which also returns the revid.
+        if (conditional && request.method !== "HEAD") {
           const revid = await revidOnly(title);
           if (revid === null) continue;
           const etag = `"${revid}-r${RENDER_VERSION}"`;
-          const headers = sec({
-            "content-type": "text/html; charset=utf-8",
-            etag,
-            "cache-control": cacheControlFor(iso, todayIso),
-            "cache-tag": tags.join(","),
-          });
-          if (conditional && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
-            return new Response(null, { status: 304, headers });
+          if (ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+            return new Response(null, {
+              status: 304,
+              headers: sec({
+                "content-type": "text/html; charset=utf-8",
+                etag,
+                "cache-control": cacheControlFor(iso, todayIso),
+                "cache-tag": tags.join(","),
+              }),
+            });
           }
-          if (request.method === "HEAD") {
-            return new Response(null, { headers });
-          }
+          // Mismatch: fall through to the content fetch.
         }
 
         const content = await fetchContent(title);
@@ -533,16 +532,19 @@ export default {
         const bodyHtml = renderWikitext(content.wikitext);
         if (textLength(bodyHtml) < 40) continue; // day page created, no news yet
 
+        const etag = `"${content.revid}-r${RENDER_VERSION}"`;
+        const headers = sec({
+          "content-type": "text/html; charset=utf-8",
+          etag,
+          "cache-control": cacheControlFor(iso, todayIso),
+          "cache-tag": tags.join(","),
+        });
+        if (conditional && ifNoneMatchMatches(request.headers.get("if-none-match"), etag)) {
+          return new Response(null, { status: 304, headers });
+        }
         const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
         const full = wrapPage(iso, content.revid, bodyHtml, currentForNav, content.timestamp, url.origin);
-        return new Response(full, {
-          headers: sec({
-            "content-type": "text/html; charset=utf-8",
-            etag: `"${content.revid}-r${RENDER_VERSION}"`,
-            "cache-control": cacheControlFor(iso, todayIso),
-            "cache-tag": tags.join(","),
-          }),
-        });
+        return new Response(request.method === "HEAD" ? null : full, { headers });
       } catch (e) {
         upstreamFailed = true;
         if (e instanceof OversizedWikitextError) {

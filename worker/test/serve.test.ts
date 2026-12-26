@@ -127,7 +127,13 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(body, /<link rel="canonical" href="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
       assert.match(body, /<meta property="og:title" content="Wikipedia news — /);
       assert.match(body, /<meta property="og:description" content="News for /);
-      assert.match(res.headers.get("etag") ?? "", /^"\d+-r3"$/);
+      assert.match(res.headers.get("etag") ?? "", /^"\d+-r[0-9a-f]+"$/);
+      // Derived render version: the SW cache name and the day-page ETag
+      // suffix are the same value, so both bust together on output changes.
+      const swRes = await worker.fetch(new Request("https://wikinews.ford-red.workers.dev/sw.js"), env(), ctx);
+      const version = (await swRes.text()).match(/wikinews-v([0-9a-f]+)/)?.[1];
+      assert.ok(version);
+      assert.equal(res.headers.get("etag"), `"200-r${version}"`);
     });
 
     await t.test("query strings canonical-redirect without upstream calls", async () => {
@@ -145,9 +151,15 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       resetStub();
       pages = { [yesterdayTitle]: { revid: 200, content: wt("alpha") } };
       const { ctx } = fakeCtx();
+      const first = await worker.fetch(
+        new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`), env(), ctx,
+      );
+      const etag = first.headers.get("etag") ?? "";
+      assert.match(etag, /^"200-r[0-9a-f]+"$/);
+      fetchUrls = [];
       const res = await worker.fetch(
         new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`, {
-          headers: { "If-None-Match": '"200-r3"' },
+          headers: { "If-None-Match": etag },
         }),
         env(), ctx,
       );
@@ -155,6 +167,61 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(fetchUrls.length, 1);
       const rvprop = new URL(fetchUrls[0].split(" ").slice(1).join(" ")).searchParams.get("rvprop") ?? "";
       assert.ok(!rvprop.includes("content"), `unexpected content fetch: ${rvprop}`);
+    });
+
+    await t.test("HEAD matches GET on empty-shell and real pages", async () => {
+      resetStub();
+      pages = {
+        [todayTitle]: { revid: 300, content: "{{Current events|top=no}}" },
+        [yesterdayTitle]: { revid: 200, content: wt("alpha") },
+      };
+      const { ctx } = fakeCtx();
+      const day = (iso: string) => `https://wikinews.ford-red.workers.dev/${slugForIso(iso)}`;
+
+      // Real page (yesterday): capture the issued ETag.
+      const getReal = await worker.fetch(new Request(day(yesterdayIso)), env(), ctx);
+      assert.equal(getReal.status, 200);
+      const realEtag = getReal.headers.get("etag") ?? "";
+      assert.match(realEtag, /^"200-r[0-9a-f]+"$/);
+      const versionSuffix = realEtag.slice('"200-'.length);
+
+      // HEAD on the real page: same ETag, no body, via the content path
+      // (the emptiness guard needs the content, not just the revid).
+      fetchUrls = [];
+      const headReal = await worker.fetch(new Request(day(yesterdayIso), { method: "HEAD" }), env(), ctx);
+      assert.equal(headReal.status, 200);
+      assert.equal(headReal.headers.get("etag"), realEtag);
+      assert.equal(await headReal.text(), "");
+      const headRvprop = new URL(fetchUrls[0].split(" ").slice(1).join(" ")).searchParams.get("rvprop") ?? "";
+      assert.ok(headRvprop.includes("content"), `unexpected revid-only HEAD: ${headRvprop}`);
+
+      // HEAD + matching If-None-Match on the real page: 304.
+      const head304 = await worker.fetch(
+        new Request(day(yesterdayIso), { method: "HEAD", headers: { "If-None-Match": realEtag } }), env(), ctx,
+      );
+      assert.equal(head304.status, 304);
+
+      // Empty-shell today (page exists, no news yet): GET and HEAD both
+      // 404 — HEAD must not answer 200/304 from the revid alone, even
+      // when presented with the ETag the revid would have produced.
+      const getEmpty = await worker.fetch(new Request(day(todayIso)), env(), ctx);
+      assert.equal(getEmpty.status, 404);
+      const headEmpty = await worker.fetch(new Request(day(todayIso), { method: "HEAD" }), env(), ctx);
+      assert.equal(headEmpty.status, 404);
+      assert.equal(await headEmpty.text(), "");
+      const headEmptyInm = await worker.fetch(
+        new Request(day(todayIso), { method: "HEAD", headers: { "If-None-Match": `"300-${versionSuffix}` } }),
+        env(), ctx,
+      );
+      assert.equal(headEmptyInm.status, 404);
+
+      // Homepage HEAD falls back to yesterday exactly like GET.
+      const headHome = await worker.fetch(
+        new Request("https://wikinews.ford-red.workers.dev/", { method: "HEAD" }), env(), ctx,
+      );
+      assert.equal(headHome.status, 200);
+      assert.equal(headHome.headers.get("etag"), realEtag);
+      assert.equal(await headHome.text(), "");
     });
 
     await t.test("pre-archive dates 404 bare without upstream calls", async () => {
@@ -303,12 +370,12 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const byUrl = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
           method: "POST", headers: { authorization: "Bearer test-token", "content-type": "application/json" },
-          body: JSON.stringify({ urls: ["/googleafbb60b7ad5d4da7.html"] }),
+          body: JSON.stringify({ urls: [`/${slugForIso(yesterdayIso)}`] }),
         }),
         authedEnv, ctx,
       );
       assert.equal(byUrl.status, 200);
-      assert.deepEqual(calls[calls.length - 1], { urls: ["https://wikinews.ford-red.workers.dev/googleafbb60b7ad5d4da7.html"] });
+      assert.deepEqual(calls[calls.length - 1], { urls: [`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`] });
 
       const noToken = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/__admin/purge", {
@@ -461,6 +528,28 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.ok(selfCalls.some((c) => c.url === "https://wikinews.ford-red.workers.dev/__admin/purge" && c.method === "POST" && c.auth === "Bearer test-token"));
       assert.ok(selfCalls.some((c) => c.method === "GET" && c.url.includes(slugForIso(yesterdayIso))));
       assert.ok(!fetchUrls.some((u) => u.includes("__admin/purge")));
+
+      // Sitemap already stored for today: a today-only change must not
+      // rebuild or rewrite it (KV puts = registry rev + meta:lastpoll).
+      pages[todayTitle] = { revid: 1000, content: wt("t3") };
+      rcEvents = [{ title: todayTitle, type: "edit", revid: 1000, timestamp: "2026-01-01T00:00:00Z" }];
+      const sitemapBefore = kv.map.get("meta:sitemap");
+      const putsBefore = kv.puts;
+      const r7 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r7.changed, 1);
+      assert.equal(kv.map.get("meta:sitemap"), sitemapBefore);
+      assert.equal(kv.map.get("meta:sitemap-date"), todayIso);
+      assert.equal(kv.puts - putsBefore, 2);
+
+      // Stored sitemap missing: the poller rebuilds it for today.
+      kv.map.delete("meta:sitemap");
+      kv.map.delete("meta:sitemap-date");
+      pages[todayTitle] = { revid: 1001, content: wt("t4") };
+      rcEvents = [{ title: todayTitle, type: "edit", revid: 1001, timestamp: "2026-01-01T00:00:00Z" }];
+      const r8 = await pollInvalidator({ KV: kv } as never, ctx);
+      assert.equal(r8.changed, 1);
+      assert.ok((kv.map.get("meta:sitemap") ?? "").includes(`/${slugForIso(todayIso)}`));
+      assert.equal(kv.map.get("meta:sitemap-date"), todayIso);
     });
 
     await t.test("pollinator retries purge when cache purge fails (registry not advanced)", async () => {
@@ -531,7 +620,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(res.headers.get("content-type") ?? "", /javascript/);
       assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; connect-src 'self'");
       const body = await res.text();
-      assert.match(body, /wikinews-v3/);
+      assert.match(body, /const CACHE = "wikinews-v[0-9a-f]+"/);
       assert.match(body, /Promise\.allSettled\(urls\.map\(\(u\) => c\.add\(u\)\)\)/);
       assert.match(body, /addEventListener\("fetch"/);
       assert.match(body, /cache\.delete/);
@@ -539,15 +628,14 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.equal(fetchUrls.length, 0);
     });
 
-    await t.test("google verification file echoes its own filename", async () => {
+    await t.test("unknown paths 404 bare without upstream calls", async () => {
       resetStub();
       const { ctx } = fakeCtx();
       const res = await worker.fetch(
         new Request("https://wikinews.ford-red.workers.dev/googleAbC123xYz9TokenValue.html"), env(), ctx,
       );
-      assert.equal(res.status, 200);
-      assert.equal(await res.text(), "google-site-verification: googleAbC123xYz9TokenValue.html");
-      assert.match(res.headers.get("cache-control") ?? "", /max-age=0/);
+      assert.equal(res.status, 404);
+      assert.match(await res.text(), /<h1>Not found<\/h1>/);
       assert.equal(fetchUrls.length, 0);
     });
 
