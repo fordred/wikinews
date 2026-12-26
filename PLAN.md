@@ -268,7 +268,8 @@ commit from the live version's `workers/commit_sha` annotation and
 deploys via this same script only if `worker/src/**`,
 `worker/wrangler.jsonc`, `worker/package*.json`, or
 `scripts/deploy.mjs` changed since; an unresolvable deployed commit
-defaults to deploy. Repo secrets: `CLOUDFLARE_API_TOKEN` (same
+defaults to deploy (decision logic in `scripts/deploy_decision.py`,
+unit-tested by the `python` job). Repo secrets: `CLOUDFLARE_API_TOKEN` (same
 scoped token) + `WIKINEWS_ADMIN_TOKEN` (the watchdog's, mapped to
 `ADMIN_TOKEN`); a missing CF secret warns and skips. Workflow
 concurrency disables cancel-in-progress for main pushes so a newer
