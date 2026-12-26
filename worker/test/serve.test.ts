@@ -124,6 +124,10 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=31536000/);
       assert.equal(res.headers.get("cross-origin-opener-policy"), "same-origin");
       assert.match(body, /<meta name="description" content="News for /);
+      assert.match(body, /<link rel="canonical" href="https:\/\/wikinews\.ford-red\.workers\.dev\/\d{6}">/);
+      assert.match(body, /<meta property="og:title" content="Wikipedia news — /);
+      assert.match(body, /<meta property="og:description" content="News for /);
+      assert.match(res.headers.get("etag") ?? "", /^"\d+-r3"$/);
     });
 
     await t.test("query strings canonical-redirect without upstream calls", async () => {
@@ -143,7 +147,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       const { ctx } = fakeCtx();
       const res = await worker.fetch(
         new Request(`https://wikinews.ford-red.workers.dev/${slugForIso(yesterdayIso)}`, {
-          headers: { "If-None-Match": '"200"' },
+          headers: { "If-None-Match": '"200-r3"' },
         }),
         env(), ctx,
       );
@@ -159,6 +163,7 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       for (const path of ["/19990101", "/20990101"]) {
         const res = await worker.fetch(new Request(`https://wikinews.ford-red.workers.dev${path}`), env(), ctx);
         assert.equal(res.status, 404, path);
+        assert.match(await res.text(), /navigator\.serviceWorker&&navigator\.serviceWorker\.register\(/);
       }
       assert.equal(fetchUrls.length, 0);
     });
@@ -317,7 +322,8 @@ test("serve paths, pollinator, admin purge, service worker", async (t) => {
       assert.match(res.headers.get("content-type") ?? "", /javascript/);
       assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; connect-src 'self'");
       const body = await res.text();
-      assert.match(body, /wikinews-v2/);
+      assert.match(body, /wikinews-v3/);
+      assert.match(body, /Promise\.allSettled\(urls\.map\(\(u\) => c\.add\(u\)\)\)/);
       assert.match(body, /addEventListener\("fetch"/);
       assert.match(body, /cache\.delete/);
       assert.match(body, /"navigate"/);

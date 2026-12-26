@@ -37,6 +37,15 @@ test("repeated source links get story-context aria-labels", () => {
   assert.match(labels[1] ?? "", /^\(Al Jazeera\) — A bomb kills ten people at a funeral in Pakistan\.$/);
 });
 
+test("source-link context does not split after abbreviations", () => {
+  const html = renderWikitext(
+    "'''News'''\n" +
+    "* The U.S. Navy says a tanker was attacked in the Strait of Hormuz today. [https://example.com/a (Reuters)]\n",
+  );
+  const label = html.match(/aria-label="([^"]+)"/)?.[1] ?? "";
+  assert.match(label, /^\(Reuters\) — The U\.S\. Navy says a tanker was attacked/);
+});
+
 test("legacy |content= wrapper (Jan 2025) renders non-empty", () => {
   const html = renderWikitext(contentOf("2025 January 15"));
   assert.match(html, /<h2>Armed conflicts and attacks<\/h2>/);

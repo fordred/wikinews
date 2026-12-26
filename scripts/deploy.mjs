@@ -147,3 +147,16 @@ if (!resp.ok || !data.success) {
 const deps = await api("GET", `/accounts/${accountId}/workers/scripts/wikinews/deployments`);
 const versionId = deps?.deployments?.[0]?.versions?.[0]?.version_id ?? data.result?.id;
 console.log(`deployed version ${versionId} for git ${gitSha.slice(0, 9)} (${gitSubject})`);
+// Cross-version Workers Caching serves old shells until TTL after a deploy;
+// purge the wikinews tag via the Worker's own endpoint (fetch-context purge
+// evicts, unlike the scheduled-handler purge). Non-fatal: version is live.
+try {
+  const purgeResp = await fetch("https://wikinews.ford-red.workers.dev/__admin/purge", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+    body: "{}",
+  });
+  console.log(`edge cache purge: HTTP ${purgeResp.status} ${await purgeResp.text()}`);
+} catch (e) {
+  console.error(`edge cache purge failed (manual purge may be needed): ${String(e).slice(0, 200)}`);
+}

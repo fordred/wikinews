@@ -15,7 +15,7 @@ import {
   buildSitemap, parseArchiveRoute, archiveIndexBody, archiveMonthBody, archiveYearBody, type ArchiveRoute,
 } from "./archive.js";
 import {
-  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, titleForIso,
+  MONTHS, START_ISO, dateFromIso, humanDate, isoForDate, parseRoute, slugForIso, titleForIso,
 } from "./dates.js";
 import type { Env } from "./env.js";
 
@@ -49,14 +49,19 @@ const CSS =
 // without Trusted Types. Keep the CSP hash above in sync with the body.
 const SW_REGISTER = `<script>navigator.serviceWorker&&navigator.serviceWorker.register(window.trustedTypes?trustedTypes.createPolicy("default",{createScriptURL:s=>{const u=new URL(s,location.href);if(u.origin!==location.origin||u.pathname!=="/sw.js")throw new TypeError("blocked sw url");return u.href}}).createScriptURL("/sw.js"):"/sw.js")</script>`;
 
-function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: string, updatedTs?: string): string {
+function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: string, updatedTs: string | undefined, origin: string): string {
   const dayUrl = `https://en.wikipedia.org/wiki/${titleForIso(iso).replace(/ /g, "_")}`;
   const updated = updatedTs && updatedTs.length >= 16 ? `Updated ${updatedTs.slice(11, 16)} UTC · ` : "";
+  const desc = `News for ${humanDate(iso)} from Wikipedia's Portal:Current events, with links to sources.`;
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="wikinews-revid" content="${revid}">` +
-    `<meta name="description" content="News for ${humanDate(iso)} from Wikipedia's Portal:Current events, with links to sources.">` +
+    `<meta name="description" content="${desc}">` +
+    `<link rel="canonical" href="${origin}/${slugForIso(iso)}">` +
+    `<meta property="og:type" content="website">` +
+    `<meta property="og:title" content="Wikipedia news — ${humanDate(iso)}">` +
+    `<meta property="og:description" content="${desc}">` +
     `<title>Wikipedia news — ${iso}</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body>${navHtml(iso, currentIso)}<main>${bodyHtml}</main>` +
     `<footer>${updated}Source: <a href="${dayUrl}">Wikipedia — Portal:Current events</a> · ` +
@@ -65,11 +70,16 @@ function wrapPage(iso: string, revid: number, bodyHtml: string, currentIso: stri
   );
 }
 
-function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string): string {
+function wrapArchivePage(title: string, bodyHtml: string, leftHtml: string, origin: string, path: string): string {
+  const desc = "Archive of Wikipedia Portal:Current events day pages, listed by year and month.";
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
-    `<meta name="description" content="Archive of Wikipedia Portal:Current events day pages, listed by year and month.">` +
+    `<meta name="description" content="${desc}">` +
+    `<link rel="canonical" href="${origin}${path}">` +
+    `<meta property="og:type" content="website">` +
+    `<meta property="og:title" content="${title} — Wikipedia news archive">` +
+    `<meta property="og:description" content="${desc}">` +
     `<title>${title} — Wikipedia news archive</title><style>${CSS}${NAV_CSS}</style></head>` +
     `<body><nav><span>${leftHtml}</span><h1 class="dt">${title}</h1>` +
     `<span class="next"><a href="/archive">Archive</a></span></nav>` +
@@ -82,12 +92,26 @@ const NOT_FOUND =
   `<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="No Wikipedia news page exists for that date."><title>Not found</title>` +
   `<style>body{font:16px/1.45 system-ui,sans-serif;margin:16px auto;max-width:42em;padding:0 12px}` +
   `@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head>` +
-  `<body><main><h1>Not found</h1><p>No news for that date.</p></main></body></html>`;
+  `<body><main><h1>Not found</h1><p>No news for that date.</p></main>${SW_REGISTER}</body></html>`;
 
-const SW_CACHE = "wikinews-v2";
+// Bump when rendered output (HTML/CSS/SW) changes: day-page ETags embed it
+// so revalidation cannot pair new headers with a stale cached body, and
+// the SW cache name derives from it so old precaches are evicted.
+const RENDER_VERSION = 3;
+const SW_CACHE = `wikinews-v${RENDER_VERSION}`;
 const SW_JS = `const CACHE = "${SW_CACHE}";
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(["/"])).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    const now = new Date();
+    const urls = ["/"];
+    for (let i = 1; i <= 7; i++) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+      urls.push("/" + String(d.getUTCFullYear()).slice(2).padStart(2, "0") + String(d.getUTCMonth() + 1).padStart(2, "0") + String(d.getUTCDate()).padStart(2, "0"));
+    }
+    await Promise.allSettled(urls.map((u) => c.add(u)));
+    await self.skipWaiting();
+  })());
 });
 self.addEventListener("activate", (e) => {
   e.waitUntil((async () => {
@@ -164,7 +188,8 @@ function handleArchive(request: Request, route: ArchiveRoute, todayIso: string):
     leftHtml = `<a href="/archive/${route.year}">← ${route.year}</a>`;
     tags.push(`archive-${route.year}-${String(route.month).padStart(2, "0")}`);
   }
-  const full = wrapArchivePage(title, bodyHtml, leftHtml);
+  const reqUrl = new URL(request.url);
+  const full = wrapArchivePage(title, bodyHtml, leftHtml, reqUrl.origin, reqUrl.pathname);
   const etag = `"a${fnv1a(full)}"`;
   const headers = sec({
     "content-type": "text/html; charset=utf-8",
@@ -436,7 +461,7 @@ export default {
         if (conditional || request.method === "HEAD") {
           const revid = await revidOnly(title);
           if (revid === null) continue;
-          const etag = `"${revid}"`;
+          const etag = `"${revid}-r${RENDER_VERSION}"`;
           const headers = sec({
             "content-type": "text/html; charset=utf-8",
             etag,
@@ -458,11 +483,11 @@ export default {
         if (textLength(bodyHtml) < 40) continue; // day page created, no news yet
 
         const currentForNav = "home" in route && iso !== todayIso ? iso : todayIso;
-        const full = wrapPage(iso, content.revid, bodyHtml, currentForNav, content.timestamp);
+        const full = wrapPage(iso, content.revid, bodyHtml, currentForNav, content.timestamp, url.origin);
         return new Response(full, {
           headers: sec({
             "content-type": "text/html; charset=utf-8",
-            etag: `"${content.revid}"`,
+            etag: `"${content.revid}-r${RENDER_VERSION}"`,
             "cache-control": cacheControlFor(iso, todayIso),
             "cache-tag": tags.join(","),
           }),

@@ -71,7 +71,19 @@ function encodeWikiTarget(target: string): string {
 function linkContext(plainBefore: string): string {
   const flat = plainBefore.replace(/\s+/g, " ").trim();
   if (!flat) return "";
-  const sentences = flat.split(/(?<=[.!?])\s+/);
+  // Merge fragments split after abbreviations/initials ("U.S. Navy …",
+  // "Dr. …", "J. R. …") back into the sentence they belong to.
+  const sentences: string[] = [];
+  for (const seg of flat.split(/(?<=[.!?])\s+/)) {
+    const prev = sentences[sentences.length - 1];
+    const continuesAbbrev = prev !== undefined && (
+      /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|Fig|No|approx)\.$/.test(prev) ||
+      /\b(?:e\.g|i\.e|U\.S|U\.K|U\.N|a\.m|p\.m)\.$/i.test(prev) ||
+      /(?:^|\s)(?:[A-Z]\.)+$/.test(prev)
+    );
+    if (continuesAbbrev) sentences[sentences.length - 1] = `${prev} ${seg}`;
+    else sentences.push(seg);
+  }
   let ctx = sentences[sentences.length - 1] ?? flat;
   if (ctx.length > 180) {
     ctx = ctx.slice(0, 180).replace(/\s+\S*$/, "");
