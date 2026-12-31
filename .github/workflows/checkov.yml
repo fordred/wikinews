@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Run Checkov
-        uses: bridgecrewio/checkov-action@13f0728da4f4b0f911cd01a766dd929ba15d6604 # v12
+        uses: bridgecrewio/checkov-action@857a12c1249b58cd0e287a3cb706bb742215a09b # v12
         with:
           directory: .github/workflows
           framework: github_actions
