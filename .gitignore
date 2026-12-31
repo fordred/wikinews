@@ -26,3 +26,11 @@ __pycache__
 .wrangler/
 .cloudflare/
 node_modules/
+
+# Local secrets: never commit real env/secret files (examples are fine).
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example

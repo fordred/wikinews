@@ -1,0 +1,9 @@
+# Sensitive paths: changes here affect CI, deployment, or the Worker's
+# bindings/secrets surface, so they always request the owner's review.
+# (Enforcement depends on branch protection requiring code-owner review.)
+/.github/ @fordred
+/scripts/deploy.mjs @fordred
+/scripts/deploy_decision.py @fordred
+/worker/wrangler.jsonc @fordred
+/worker/package.json @fordred
+/worker/package-lock.json @fordred
