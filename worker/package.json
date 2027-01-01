@@ -10,7 +10,7 @@
     "deploy": "node ../scripts/deploy.mjs"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261223.1",
+    "@cloudflare/workers-types": "^5.20261225.1",
     "@eslint/js": "^9.39.5",
     "@microsoft/eslint-formatter-sarif": "^3.1.0",
     "@types/node": "^26.6.12",
